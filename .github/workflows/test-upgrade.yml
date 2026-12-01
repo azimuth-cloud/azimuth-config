@@ -59,7 +59,6 @@ jobs:
     permissions:
       contents: read
     steps:
-
       - name: Checkout the initial git ref
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -145,12 +144,70 @@ jobs:
           source ./bin/activate "$AZIMUTH_CONFIG_ENVIRONMENT" "$AZIMUTH_ENVIRONMENT"
           ./bin/run-tests --include create --outputdir reports/create
 
+      - name: Write verify progress helper
+        run: |
+          cat > "$RUNNER_TEMP/verify-with-progress" <<'SCRIPT'
+          #!/usr/bin/env bash
+          set -e
+          outdir="$1"
+          mkdir -p "$outdir"
+          trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
+
+          # Robot's debugfile is written live; drop DEBUG noise and collapse repeated poll messages
+          tail -n +1 -F --pid=$$ "$outdir/debug.log" 2>/dev/null | awk '
+            / - DEBUG - / { skip = 1; next }
+            /^20[0-9][0-9]-/ {
+              skip = 0; msg = $0; sub(/^[0-9-]+ [0-9:.]+ - /, "", msg)
+              if (msg == last) { if (++n % 20 == 0) { print $0 " (x" n ")"; fflush() } ; next }
+              last = msg; n = 1; print; fflush(); next
+            }
+            skip || /^[=~-]+$/ { next }
+            { print; fflush() }
+          ' &
+
+          snapshot() {
+            ./bin/seed-ssh -- bash -s <<'EOF' || true
+          f="$(ls ~/kubeconfig-*.yaml 2>/dev/null | head -n 1)"; [ -n "$f" ] && export KUBECONFIG="$f"
+          echo "### CaaS / Kubernetes clusters"
+          kubectl get clusters.caas.azimuth.stackhpc.com -A -o wide
+          kubectl get clusters.azimuth.stackhpc.com -A -o wide
+          echo "### Pods not Running/Completed"
+          kubectl get pods -A -o wide --no-headers | awk '$4 != "Running" && $4 != "Completed"'
+          echo "### Tenancy jobs and pods"
+          kubectl get jobs -A --no-headers | awk '$1 ~ /^az-/'
+          kubectl get pods -A --no-headers | awk '$1 ~ /^az-/'
+          echo "### CaaS job logs"
+          for p in $(kubectl get pods -A --no-headers -o custom-columns=:metadata.namespace,:metadata.name |
+                     awk '$1 ~ /^az-/ && $2 ~ /-(create|update|remove)-/ {print $1 "/" $2}'); do
+            echo "--- $p"; kubectl -n "${p%/*}" logs "${p#*/}" --all-containers --tail=40
+          done
+          echo "### Tenancy events"
+          kubectl get events -A --sort-by=.lastTimestamp --no-headers | awk '$1 ~ /^az-/' | tail -n 30
+          echo "### Operator logs (last 10m)"
+          for d in azimuth-caas-operator azimuth-capi-operator; do
+            echo "--- $d"; kubectl -n azimuth logs "deploy/$d" --since=10m | grep -v httpcore | tail -n 40
+          done
+          EOF
+          }
+          ( while sleep 600; do
+              echo "::group::platform snapshot $(date -u +%T)"
+              snapshot 2>&1
+              echo "::endgroup::"
+            done ) &
+
+          ./bin/run-tests --include verify --outputdir "$outdir" --debugfile debug.log
+          SCRIPT
+          chmod +x "$RUNNER_TEMP/verify-with-progress"
+        if: ${{ !cancelled() }}
+
       - name: Verify test platforms
         run: |
           set -e
           source ./ci.env
           source ./bin/activate "$AZIMUTH_CONFIG_ENVIRONMENT" "$AZIMUTH_ENVIRONMENT"
-          ./bin/run-tests --include verify --outputdir reports/verify-create
+          "$RUNNER_TEMP/verify-with-progress" reports/verify-create
+        # Leaves time for the upgrade and for cleanup before GitHub's 6h job limit
+        timeout-minutes: 120
         if: ${{ !cancelled() && contains(fromJSON('["success", "failure"]'), steps.tests-create.conclusion) }}
 
       - name: Checkout code under test
@@ -202,7 +259,8 @@ jobs:
           set -e
           source ./ci.env
           source ./bin/activate "$AZIMUTH_CONFIG_ENVIRONMENT" "$AZIMUTH_ENVIRONMENT"
-          ./bin/run-tests --include verify --outputdir reports/verify-post-azimuth-upgrade
+          "$RUNNER_TEMP/verify-with-progress" reports/verify-post-azimuth-upgrade
+        timeout-minutes: 60
         if: ${{ !cancelled() && steps.regenerate-tests.conclusion == 'success' }}
 
       - name: Upgrade test platforms
@@ -218,7 +276,8 @@ jobs:
           set -e
           source ./ci.env
           source ./bin/activate "$AZIMUTH_CONFIG_ENVIRONMENT" "$AZIMUTH_ENVIRONMENT"
-          ./bin/run-tests --include verify --outputdir reports/verify-post-platform-upgrade
+          "$RUNNER_TEMP/verify-with-progress" reports/verify-post-platform-upgrade
+        timeout-minutes: 60
         if: ${{ !cancelled() && steps.regenerate-tests.conclusion == 'success' }}
 
       - name: Delete test platforms
