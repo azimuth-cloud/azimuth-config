@@ -77,6 +77,8 @@ jobs:
           # For Kubernetes, generate a single named test that can be referenced
           # after the upgrade
           extra-vars: |
+            # 2026.10.0 ships 0.13.1, which crashes on Leafcloud's catalog (azimuth-schedule-operator#296)
+            azimuth_schedule_operator_chart_version: 0.13.2
             upgrade_test_kubernetes_latest_available_version: >-
               {{-
                 generate_tests_installed_kubernetes_templates |
