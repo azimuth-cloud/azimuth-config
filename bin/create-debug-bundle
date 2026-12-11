@@ -118,6 +118,18 @@ kubectl -n capi-system logs --since=1h deploy/capi-controller-manager > debug-bu
 kubectl -n capo-system logs --since=1h deploy/capo-controller-manager > debug-bundle/logs-capo-controller-manager.txt 2>&1 || true
 kubectl -n ingress-nginx logs --since=1h deploy/ingress-nginx-controller > debug-bundle/logs-ingress-nginx-controller.txt 2>&1 || true
 
+# Get output of failing Ansible runner tasks for CaaS clusters by querying ARA API
+echo "Starting port-forward for ARA API"
+kubectl port-forward -n azimuth svc/azimuth-caas-operator-ara 8000:8000 >/dev/null 2>&1 &
+trap 'kill "$PF_PID" 2>/dev/null || true' EXIT
+# Wait for port-forward
+sleep 5
+curl -s "http://localhost:8000/api/v1/results?status=failed&ignore_errors=false" \
+  | jq -r '.results[].id' \
+  | while read -r id; do
+      curl -s "http://localhost:8000/api/v1/results/\${id}" | jq >> debug-bundle/failed-caas-jobs.txt
+    done
+
 tar -czf debug-bundle.tar.gz -C debug-bundle \$(ls -A debug-bundle)
 EOF
 echo "[INFO] Fetching debug bundle"
