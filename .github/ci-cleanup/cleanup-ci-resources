@@ -503,25 +503,15 @@ class CleanupRunner:
             return True
 
         if kind == "security_group":
-            # Check port use and references from other security groups.
+            # Only check port use; SG-to-SG rule references are broken in cleanup_one.
             ports = self.list_resources("port", refresh=True)
-            groups = self.list_resources("security_group", refresh=True)
-            if ports is None or groups is None:
+            if ports is None:
                 return False
-            if any(
-                not isinstance(get_field(port, "security_group_ids"), list)
-                or resource_id in get_field(port, "security_group_ids")
-                for port in ports
-            ):
-                return False
-            for group in groups:
-                # The group's own rules are deleted with it.
-                if get_field(group, "id") == resource_id:
-                    continue
-                rules = get_field(group, "security_group_rules")
-                if not isinstance(rules, list):
+            for port in ports:
+                sg_ids = get_field(port, "security_group_ids")
+                if not isinstance(sg_ids, list):
                     return False
-                if any(get_field(rule, "remote_group_id") == resource_id for rule in rules):
+                if resource_id in sg_ids:
                     return False
             return True
 
@@ -872,6 +862,24 @@ class CleanupRunner:
             # Remove router interfaces and the gateway before deleting the router.
             self.cleanup_router(current)
             return
+
+        ### security_group ###
+        if kind == "security_group":
+            # Break circular SG-to-SG rule references before deletion.
+            groups = self.list_resources("security_group")
+            if groups is None:
+                return
+            for other in groups:
+                if get_field(other, "id") == get_field(current, "id"):
+                    continue
+                for rule in get_field(other, "security_group_rules") or []:
+                    if get_field(rule, "remote_group_id") != get_field(current, "id"):
+                        continue
+                    try:
+                        proxy.delete_security_group_rule(get_field(rule, "id"), ignore_missing=True)
+                    except API_ERRORS as exc:
+                        self.record_error("delete", "security_group_rule", get_field(rule, "id"), exc)
+                        return
 
         ### LoadBalancer ###
         if kind == "load_balancer":
