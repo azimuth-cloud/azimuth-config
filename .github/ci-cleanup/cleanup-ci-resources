@@ -275,8 +275,12 @@ class CleanupRunner:
         if followup:
             # Detachment changes timestamps. Do not wait another 24 hours after parent deletion.
             return True
-        # For other leftovers, use time since the last update.
-        timestamp = resource_datetime(get_field(resource, "updated_at") or get_field(resource, "created_at"))
+        # Networks, subnets and security_group: use created_at — deleting their dependencies bumps
+        # updated_at in the same pass, which would push the age check past the cutoff and skip cleanup.
+        if kind in {"network", "subnet", "security_group"}:
+            timestamp = resource_datetime(get_field(resource, "created_at"))
+        else:
+            timestamp = resource_datetime(get_field(resource, "updated_at") or get_field(resource, "created_at"))
         return timestamp is not None and timestamp <= self.unused_cutoff
 
     # Read Nova's attachment API because server list fields may be incomplete.
