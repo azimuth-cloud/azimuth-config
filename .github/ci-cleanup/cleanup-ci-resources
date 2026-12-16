@@ -1016,6 +1016,7 @@ class CleanupRunner:
     def cleanup_resources(self):
         # follow the cleanup order so dependent resources can be removed afterwards.
         for kind in CLEANUP_ORDER:
+            LOGGER.info("Checking %s resources", kind)
             resources = self.list_resources(kind)
             if resources is None:
                 # A failed lookup does not stop cleanup of other resource types.
