@@ -407,7 +407,7 @@ class CleanupRunner:
             return True
         addresses = self.member_addresses(member)
 
-        if not isinstance(access_subnet, str) or not access_subnet or addresses is None:
+        if addresses is None:
             return None
         try:
             # The backend address may be in a different subnet. Keep that subnet too.
