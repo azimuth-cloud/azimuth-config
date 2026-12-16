@@ -537,7 +537,7 @@ class CleanupRunner:
                         return False
                     shared_addresses = addresses & fixed_addresses
                     # Keep backends with a port when active or used by VM.
-                    if shared_addresses and (not self.idle_port(port) or get_field(port, "id") in nova_ports):
+                    if shared_addresses and (not self.idle_port(port, allow_unknown_binding=True) or get_field(port, "id") in nova_ports):
                         return False
                     matched.update(shared_addresses)
                 if not addresses <= matched:
