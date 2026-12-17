@@ -161,3 +161,9 @@ Once the upgrade branch has been merged into your `main` branch, you can follow 
 steps for [Activating an environment](../deployment/index.md#activating-an-environment),
 and [Deploying Azimuth](../deployment/index.md#deploying-an-environment) to deploy the
 upgrade.
+
+### Adopting the Go Janitor
+
+The version of `azimuth-ops` in `requirements.yml` determines which Janitor your site runs.
+When you first deploy a release that switches to the Go Janitor, let cluster deletions finish and pause new ones until the upgrade completes.
+See the [azimuth-ops readme](https://github.com/azimuth-cloud/ansible-collection-azimuth-ops#readme) for the Helm settings and how to resume an interrupted upgrade.
