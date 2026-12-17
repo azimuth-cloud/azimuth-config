@@ -13,7 +13,7 @@ import time
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import openstack
@@ -118,7 +118,7 @@ def resource_datetime(value):
         except ValueError:
             return None
     if isinstance(value, datetime):
-        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
     return None
 
 
@@ -153,7 +153,7 @@ class CleanupRunner:
         # only use the project selected by the CI credentials.
         if not self.project_id:
             raise ConfigurationError("OpenStack credentials must be scoped to a project")
-        self.now = now or datetime.now(timezone.utc)
+        self.now = now or datetime.now(UTC)
         self.server_cutoff = self.now - timedelta(hours=SERVER_RETENTION_HOURS)
         self.unused_cutoff = self.now - timedelta(hours=UNUSED_RESOURCE_HOURS)
         self.apply, self.delete_all_keypairs = delete_resources, delete_all_keypairs
@@ -537,7 +537,9 @@ class CleanupRunner:
                         return False
                     shared_addresses = addresses & fixed_addresses
                     # Keep backends with a port when active or used by VM.
-                    if shared_addresses and (not self.idle_port(port, allow_unknown_binding=True) or get_field(port, "id") in nova_ports):
+                    if shared_addresses and (
+                        not self.idle_port(port, allow_unknown_binding=True) or get_field(port, "id") in nova_ports
+                    ):
                         return False
                     matched.update(shared_addresses)
                 if not addresses <= matched:
