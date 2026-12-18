@@ -215,7 +215,7 @@ generate_tests_kubernetes_apps_test_case_daskhub_enabled: true
 generate_tests_kubernetes_apps_test_case_jupyterhub_enabled: true
 ```
 
-There is an example of this in the [example environment](../../environments/example/inventory/group_vars/all/variables.yml), the example .
+You can find these settings in `environments/example/inventory/group_vars/all/variables.yml` in your checkout.
 
 ### CaaS cluster types
 
@@ -299,8 +299,8 @@ For Kubernetes cluster templates, the generated test cases perform the following
 1. Build the Kubernetes cluster configuration
 2. Create a Kubernetes cluster using the configuration
 3. Wait for the Kubernetes cluster to become `Ready`
-4. Check that the Zenith service for the Kubernetes Dashboard is working, if configured
-5. Check that the Zenith service for the monitoring is working, if configured
+4. Check that the Zenith service for the Headlamp dashboard is working, if configured
+5. Check that the cluster's Grafana dashboard is accessible through Zenith, if monitoring is enabled
 6. Delete the Kubernetes cluster
 
 <!-- prettier-ignore-start -->
