@@ -1,6 +1,8 @@
 # Developing Azimuth
 
-Azimuth includes an API, a UI and several Kubernetes operators. You can check some changes locally, testing login, cloud resources and interactions between components requires a running deployment.
+Azimuth includes an API, a UI and several Kubernetes operators.
+You can check some changes locally.
+Testing login, cloud resources and interactions between components requires a running deployment.
 
 ## Checks without a cloud
 
@@ -91,7 +93,7 @@ Azimuth has a number of components, mostly written in Python:
 - [Azimuth schedule operator](https://github.com/azimuth-cloud/azimuth-schedule-operator) - Kubernetes operator implementing platform scheduling
 - [Zenith](https://github.com/azimuth-cloud/zenith) - secure, tunnelling application proxy used to expose platform services
 - [Cluster API addon provider](https://github.com/azimuth-cloud/cluster-api-addon-provider) - addons for Cluster API clusters
-- [Cluster API janitor for OpenStack](https://github.com/azimuth-cloud/cluster-api-janitor-openstack) - resource cleanup for Cluster API clusters on OpenStack clouds
+- [Go Cluster API Janitor for OpenStack](https://github.com/azimuth-cloud/capi-janitor-openstack-go) - resource cleanup for Cluster API clusters on OpenStack clouds
 
 It is useful to develop these components in the context of a running Azimuth installation,
 as they have dependencies on each other.
@@ -219,6 +221,9 @@ components:
   azimuth-caas-operator:
     enabled: false
 ```
+
+If you have a Python Janitor checkout at `../cluster-api-janitor-openstack`, set `components.cluster-api-janitor-openstack.enabled` to `false` before [switching to Go](../repository/index.md#adopting-the-go-janitor).
+Otherwise Tilt can reinstall the Python chart the next time you run `./bin/tilt-up`.
 
 Once you have checked out all of the components that you want to develop, you can start the
 development environment using:

@@ -12,6 +12,7 @@ import requests
 import yaml
 
 API_URL = "https://api.github.com"
+GO_JANITOR_CHART = "oci://quay.io/azimuth/cluster-api-janitor-openstack-charts/cluster-api-janitor-openstack"
 COMPONENTS = [
     {
         "name": "azimuth-images",
@@ -143,22 +144,22 @@ def fetch_releases(
     Returns the stable releases for the specified repo. It assumes that the GitHub
     API produces the releases in order (which it does).
     """
-    seen_max = False
+    seen_max = max is None
     for release in github_fetch_list(session, f"{API_URL}/repos/{repo}/releases"):
+        if release.get("draft"):
+            continue
         version = release["tag_name"]
-        # Deal with hitting the min version
-        if min and version == min:
-            if seen_max and inclusive_min and is_stable(version):
-                yield release
-            break
-        # Deal with hitting the max version
-        if not max or version == max:
+        # A published RC can start the range when generating notes for that RC.
+        if version == max:
             seen_max = True
-            if max and not inclusive_max:
-                continue
-        # Only yield stable versions once we have seen the max
-        if seen_max and is_stable(version):
+        if not seen_max or release.get("prerelease"):
+            continue
+        if version == min and not inclusive_min:
+            break
+        if (version != max or inclusive_max) and is_stable(version):
             yield release
+        if version == min:
+            break
 
 
 def fetch_release_by_tag(session, repo, tag):
@@ -184,12 +185,12 @@ def fetch_ops_tag_for_release(session, repo, tag):
     return yaml.safe_load(content)["collections"][0]["version"]
 
 
-def fetch_component_version_for_ops_tag(session, tag, component):
+def fetch_component_release_for_ops_tag(session, tag, component):
     """
-    Returns the version of the specified component that is used in the specified azimuth-ops tag.
+    Returns the release repository name and tag used by an azimuth-ops tag.
     """
     response = session.get(
-        f"{API_URL}/repos/azimuth-cloud/ansible-collection-azimuth-ops/contents/{component['path']}",  # pylint: disable=line-too-long # noqa: E501
+        f"{API_URL}/repos/azimuth-cloud/ansible-collection-azimuth-ops/contents/{component['path']}",
         params={"ref": tag},
         headers={"Content-Type": "application/vnd.github.raw+json"},
     )
@@ -202,7 +203,15 @@ def fetch_component_version_for_ops_tag(session, tag, component):
         version_keys = component["version_key"]
     else:
         version_keys = [component["version_key"]]
-    return next(data[key] for key in version_keys if key in data)
+    version = next(data[key] for key in version_keys if key in data)
+    name = component["name"]
+    if name == "cluster-api-janitor-openstack":
+        chart = data.get("clusterapi_janitor_openstack_chart_name", "").rstrip("/")
+        repo = data.get("clusterapi_janitor_openstack_chart_repo", "").rstrip("/")
+        if chart == GO_JANITOR_CHART or f"{repo}/{chart}" == GO_JANITOR_CHART:
+            name = "capi-janitor-openstack-go"
+            version = f"v{version.removeprefix('v')}"
+    return name, version
 
 
 def release_notes_for_component(session, name, org, from_version, to_version):
@@ -291,17 +300,28 @@ def main():
         # Produce release notes for each component in azimuth-ops
         for component in COMPONENTS:
             print(f"[INFO]   fetching versions for component - {component['name']}")
-            component_vn_current = fetch_component_version_for_ops_tag(session, current_ops_tag, component)
-            component_vn_previous = fetch_component_version_for_ops_tag(session, previous_ops_tag, component)
-            if component_vn_current == component_vn_previous:
+            current_name, current_version = fetch_component_release_for_ops_tag(session, current_ops_tag, component)
+            previous_name, previous_version = fetch_component_release_for_ops_tag(session, previous_ops_tag, component)
+            if (current_name, current_version) == (previous_name, previous_version):
                 print("[WARN]     found same version at both releases - skipping")
+                continue
+            org = component.get("org", "azimuth-cloud")
+            if current_name != previous_name:
+                release_notes.append(
+                    f"Migrated from [{previous_name} @ `{previous_version}`]"
+                    f"(https://github.com/{org}/{previous_name}/releases/tag/{previous_version}) "
+                    f"to [{current_name} @ `{current_version}`]"
+                    f"(https://github.com/{org}/{current_name}/releases/tag/{current_version})."
+                )
+                # The previous repository's version is not a lower bound in the new repository.
+                previous_version = None
             release_notes.extend(
                 release_notes_for_component(
                     session,
-                    component["name"],
-                    component.get("org", "azimuth-cloud"),
-                    component_vn_previous,
-                    component_vn_current,
+                    current_name,
+                    org,
+                    previous_version,
+                    current_version,
                 )
             )
 

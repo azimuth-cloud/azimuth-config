@@ -215,7 +215,7 @@ generate_tests_kubernetes_apps_test_case_daskhub_enabled: true
 generate_tests_kubernetes_apps_test_case_jupyterhub_enabled: true
 ```
 
-There is an example of this in the [example environment](../../environments/example/inventory/group_vars/all/variables.yml), the example .
+The [example environment](https://github.com/azimuth-cloud/azimuth-config/blob/devel/environments/example/inventory/group_vars/all/variables.yml) shows how to enable individual app tests.
 
 ### CaaS cluster types
 
