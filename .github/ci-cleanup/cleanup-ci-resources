@@ -13,7 +13,7 @@ import time
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import openstack
@@ -118,7 +118,7 @@ def resource_datetime(value):
         except ValueError:
             return None
     if isinstance(value, datetime):
-        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
     return None
 
 
@@ -153,7 +153,7 @@ class CleanupRunner:
         # only use the project selected by the CI credentials.
         if not self.project_id:
             raise ConfigurationError("OpenStack credentials must be scoped to a project")
-        self.now = now or datetime.now(timezone.utc)
+        self.now = now or datetime.now(UTC)
         self.server_cutoff = self.now - timedelta(hours=SERVER_RETENTION_HOURS)
         self.unused_cutoff = self.now - timedelta(hours=UNUSED_RESOURCE_HOURS)
         self.apply, self.delete_all_keypairs = delete_resources, delete_all_keypairs
@@ -275,8 +275,12 @@ class CleanupRunner:
         if followup:
             # Detachment changes timestamps. Do not wait another 24 hours after parent deletion.
             return True
-        # For other leftovers, use time since the last update.
-        timestamp = resource_datetime(get_field(resource, "updated_at") or get_field(resource, "created_at"))
+        # Networks, subnets and security_group: use created_at — deleting their dependencies bumps
+        # updated_at in the same pass, which would push the age check past the cutoff and skip cleanup.
+        if kind in {"network", "subnet", "security_group"}:
+            timestamp = resource_datetime(get_field(resource, "created_at"))
+        else:
+            timestamp = resource_datetime(get_field(resource, "updated_at") or get_field(resource, "created_at"))
         return timestamp is not None and timestamp <= self.unused_cutoff
 
     # Read Nova's attachment API because server list fields may be incomplete.
@@ -403,7 +407,7 @@ class CleanupRunner:
             return True
         addresses = self.member_addresses(member)
 
-        if not isinstance(access_subnet, str) or not access_subnet or addresses is None:
+        if addresses is None:
             return None
         try:
             # The backend address may be in a different subnet. Keep that subnet too.
@@ -499,25 +503,15 @@ class CleanupRunner:
             return True
 
         if kind == "security_group":
-            # Check port use and references from other security groups.
+            # Only check port use; SG-to-SG rule references are broken in cleanup_one.
             ports = self.list_resources("port", refresh=True)
-            groups = self.list_resources("security_group", refresh=True)
-            if ports is None or groups is None:
+            if ports is None:
                 return False
-            if any(
-                not isinstance(get_field(port, "security_group_ids"), list)
-                or resource_id in get_field(port, "security_group_ids")
-                for port in ports
-            ):
-                return False
-            for group in groups:
-                # The group's own rules are deleted with it.
-                if get_field(group, "id") == resource_id:
-                    continue
-                rules = get_field(group, "security_group_rules")
-                if not isinstance(rules, list):
+            for port in ports:
+                sg_ids = get_field(port, "security_group_ids")
+                if not isinstance(sg_ids, list):
                     return False
-                if any(get_field(rule, "remote_group_id") == resource_id for rule in rules):
+                if resource_id in sg_ids:
                     return False
             return True
 
@@ -543,7 +537,9 @@ class CleanupRunner:
                         return False
                     shared_addresses = addresses & fixed_addresses
                     # Keep backends with a port when active or used by VM.
-                    if shared_addresses and (not self.idle_port(port) or get_field(port, "id") in nova_ports):
+                    if shared_addresses and (
+                        not self.idle_port(port, allow_unknown_binding=True) or get_field(port, "id") in nova_ports
+                    ):
                         return False
                     matched.update(shared_addresses)
                 if not addresses <= matched:
@@ -869,6 +865,24 @@ class CleanupRunner:
             self.cleanup_router(current)
             return
 
+        ### security_group ###
+        if kind == "security_group":
+            # Break circular SG-to-SG rule references before deletion.
+            groups = self.list_resources("security_group")
+            if groups is None:
+                return
+            for other in groups:
+                if get_field(other, "id") == get_field(current, "id"):
+                    continue
+                for rule in get_field(other, "security_group_rules") or []:
+                    if get_field(rule, "remote_group_id") != get_field(current, "id"):
+                        continue
+                    try:
+                        proxy.delete_security_group_rule(get_field(rule, "id"), ignore_missing=True)
+                    except API_ERRORS as exc:
+                        self.record_error("delete", "security_group_rule", get_field(rule, "id"), exc)
+                        return
+
         ### LoadBalancer ###
         if kind == "load_balancer":
             # Octavia may have started another operation since our first check.
@@ -1016,6 +1030,7 @@ class CleanupRunner:
     def cleanup_resources(self):
         # follow the cleanup order so dependent resources can be removed afterwards.
         for kind in CLEANUP_ORDER:
+            LOGGER.info("Checking %s resources", kind)
             resources = self.list_resources(kind)
             if resources is None:
                 # A failed lookup does not stop cleanup of other resource types.
