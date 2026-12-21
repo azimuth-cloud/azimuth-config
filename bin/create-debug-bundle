@@ -118,6 +118,11 @@ kubectl -n capi-system logs --since=1h deploy/capi-controller-manager > debug-bu
 kubectl -n capo-system logs --since=1h deploy/capo-controller-manager > debug-bundle/logs-capo-controller-manager.txt 2>&1 || true
 kubectl -n ingress-nginx logs --since=1h deploy/ingress-nginx-controller > debug-bundle/logs-ingress-nginx-controller.txt 2>&1 || true
 
+# Prometheus scrape targets and alerts, including labels, via the API server service proxy.
+prometheus_proxy=/api/v1/namespaces/monitoring-system/services/kube-prometheus-stack-prometheus:9090/proxy
+kubectl get --raw "\${prometheus_proxy}/api/v1/targets?state=active" > debug-bundle/prometheus-targets.json 2>&1 || true
+kubectl get --raw "\${prometheus_proxy}/api/v1/alerts" > debug-bundle/prometheus-alerts.json 2>&1 || true
+
 tar -czf debug-bundle.tar.gz -C debug-bundle \$(ls -A debug-bundle)
 EOF
 echo "[INFO] Fetching debug bundle"
