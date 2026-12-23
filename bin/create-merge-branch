@@ -16,7 +16,6 @@ function get_latest_release_tag() {
 
   # Fetch the tag for the latest release from the upstream repository
   release_tag="$(curl -fsSL "https://api.github.com/repos/${upstream_repo}/releases/latest" | jq -r '.tag_name')"
-  echo "[INFO] Found latest release tag - $release_tag"
 
   echo -n "$release_tag"
 }
