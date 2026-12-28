@@ -1,0 +1,6 @@
+# Allowlist: the deployer image only needs the dependency pins and the
+# collection installer. Never send environments, secrets or venvs to the build.
+*
+!requirements.txt
+!requirements.yml
+!bin/install-collections

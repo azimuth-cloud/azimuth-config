@@ -1,0 +1,143 @@
+---
+# Builds and publishes the Azimuth deployer image, which contains Python,
+# Ansible, the Azimuth collections and OpenTofu. Collections come from
+# Ansible Galaxy when it is available, otherwise from git.
+name: Publish deployer image
+
+on: # yamllint disable-line rule:truthy
+  push:
+    branches:
+      - devel
+      - stable
+    # Every Azimuth release gets its image
+    tags:
+      - "*"
+    paths:
+      - Containerfile
+      - .dockerignore
+      - requirements.txt
+      - requirements.yml
+      - bin/install-collections
+      - .github/workflows/publish-image.yml
+  # Allows (re)building the image for an existing release
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: The ref (e.g. a release tag) to build the image for.
+        type: string
+        required: true
+      collections-source:
+        description: >-
+          Where to install the Ansible collections from.
+          auto uses Galaxy when it is available, otherwise git.
+        type: choice
+        default: auto
+        options:
+          - auto
+          - galaxy
+          - git
+
+jobs:
+  build_push_image:
+    name: Build and push image (${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    if: github.repository == 'azimuth-cloud/azimuth-config'
+    strategy:
+      matrix:
+        include:
+          - variant: base
+            suffix: ""
+            platforms: linux/amd64,linux/arm64
+            build-args: WITH_TEST_TOOLS=false
+          # firefox-esr for the test suites, only needed on amd64 CI runners
+          - variant: test
+            suffix: -test
+            platforms: linux/amd64
+            build-args: WITH_TEST_TOOLS=true
+    permissions:
+      contents: read
+      id-token: write         # needed for signing the images with GitHub OIDC Token
+      packages: write         # required for pushing container images
+      security-events: write  # required for pushing SARIF files
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@b45d80f862d83dbcd57f89517bcf500b2ab88fb2 # v4.0.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Calculate metadata for image
+        id: image-meta
+        uses: docker/metadata-action@030e881283bb7a6894de51c315a6bfe6a94e05cf # v6.0.0
+        with:
+          images: ghcr.io/azimuth-cloud/azimuth-config
+          flavor: |
+            latest=false
+            suffix=${{ matrix.suffix }}
+          # Release tag (or branch name), plus the commit SHA
+          tags: |
+            type=ref,event=branch
+            type=ref,event=tag
+            type=raw,value=${{ inputs.ref }},enable=${{ github.event_name == 'workflow_dispatch' }}
+            type=sha,format=long
+
+      - name: Build and push image
+        uses: azimuth-cloud/github-actions/docker-multiarch-build-push@master
+        with:
+          cache-key: deployer-${{ matrix.variant }}
+          context: .
+          file: ./Containerfile
+          platforms: ${{ matrix.platforms }}
+          build-args: |
+            ${{ matrix.build-args }}
+            COLLECTIONS_SOURCE=${{ inputs.collections-source || 'auto' }}
+          push: true
+          tags: ${{ steps.image-meta.outputs.tags }}
+          labels: ${{ steps.image-meta.outputs.labels }}
+
+  smoke_test:
+    name: Smoke test image
+    runs-on: ubuntu-latest
+    needs:
+      - build_push_image
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@b45d80f862d83dbcd57f89517bcf500b2ab88fb2 # v4.0.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check tools and collections are usable without Galaxy
+        run: |
+          set -e
+          IMAGE="ghcr.io/azimuth-cloud/azimuth-config:sha-$(git rev-parse HEAD)"
+          docker run --rm \
+            --add-host galaxy.ansible.com:127.0.0.1 \
+            -v "$PWD:/azimuth-config:ro" \
+            "$IMAGE" \
+            bash -ec '
+              ansible --version
+              echo "Collections installed from: $(cat "$ANSIBLE_COLLECTIONS_PATH/.azimuth-collections-source")"
+              ansible-galaxy collection list
+              tofu version
+              openstack --version
+              ansible-playbook -i localhost, --syntax-check \
+                azimuth_cloud.azimuth_ops.provision
+            '

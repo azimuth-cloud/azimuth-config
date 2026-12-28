@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+
+#####
+# Starts a shell (or runs a command) in the Azimuth deployer image, with this
+# configuration repository mounted at /azimuth-config
+#
+# Usage: ./bin/run-in-container [command...]
+#
+# Environment:
+#   AZIMUTH_DEPLOYER_IMAGE  image to use
+#                           (default: ghcr.io/azimuth-cloud/azimuth-config:<latest tag>)
+#   CONTAINER_ENGINE        docker or podman (default: the first one found)
+#####
+
+set -eo pipefail
+
+AZIMUTH_CONFIG_ROOT="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
+
+ENGINE="${CONTAINER_ENGINE:-$(command -v podman || command -v docker || true)}"
+if [ -z "$ENGINE" ]; then
+  echo "Neither podman nor docker was found" >&2
+  exit 1
+fi
+
+if [ -z "$AZIMUTH_DEPLOYER_IMAGE" ]; then
+  # Use the image of the most recent release this checkout is based on
+  TAG="$(git -C "$AZIMUTH_CONFIG_ROOT" describe --tags --abbrev=0)"
+  AZIMUTH_DEPLOYER_IMAGE="ghcr.io/azimuth-cloud/azimuth-config:$TAG"
+fi
+
+ARGS=(--rm -i -v "$AZIMUTH_CONFIG_ROOT:/azimuth-config")
+[ -t 0 ] && ARGS+=(-t)
+# Map the user so that files written to the checkout keep the right owner
+if [[ "$(basename "$ENGINE")" == podman ]]; then
+  ARGS+=(--userns=keep-id)
+else
+  ARGS+=(--user "$(id -u):$(id -g)" -e HOME=/home/ubuntu)
+fi
+# Make SSH keys and the agent available, e.g. for the seed node
+[ -d "$HOME/.ssh" ] && ARGS+=(-v "$HOME/.ssh:/home/ubuntu/.ssh:ro")
+if [ -n "$SSH_AUTH_SOCK" ]; then
+  ARGS+=(-v "$SSH_AUTH_SOCK:/ssh-agent" -e SSH_AUTH_SOCK=/ssh-agent)
+fi
+# Pass OpenStack credentials through
+for var in $(env | grep -o '^OS_[A-Z_]*'); do
+  ARGS+=(-e "$var")
+done
+
+exec "$ENGINE" run "${ARGS[@]}" "$AZIMUTH_DEPLOYER_IMAGE" "${@:-/bin/bash}"
