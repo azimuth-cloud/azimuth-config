@@ -21,6 +21,8 @@ on: # yamllint disable-line rule:truthy
       - .github/workflows/publish-image.yml
   # Allows (re)building the image for an existing release
   workflow_dispatch:
+    # yamllint disable-line rule:line-length
+    # checkov:skip=CKV_GHA_7: "The build output cannot be affected by user parameters other than the build entry point and the top-level source location. GitHub Actions workflow_dispatch inputs MUST be empty. "
     inputs:
       ref:
         description: The ref (e.g. a release tag) to build the image for.

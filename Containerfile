@@ -34,7 +34,6 @@ COPY requirements.txt requirements.yml /build/
 COPY bin/install-collections /build/bin/
 
 RUN python3 -m venv /opt/azimuth/venv && \
-    pip install --no-cache-dir -U pip && \
     pip install --no-cache-dir -r /build/requirements.txt
 
 ARG COLLECTIONS_SOURCE=auto
@@ -46,11 +45,11 @@ RUN AZIMUTH_COLLECTIONS_SOURCE="$COLLECTIONS_SOURCE" \
 # Install the OpenTofu version expected by azimuth_cloud.terraform, so that
 # its install role finds it on the PATH and downloads nothing at runtime
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+WORKDIR /tmp
 RUN TOFU_VERSION="$(python -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["terraform_version_max"])' \
       "$ANSIBLE_COLLECTIONS_PATH/ansible_collections/azimuth_cloud/terraform/roles/install/defaults/main.yml")" && \
     base="https://github.com/opentofu/opentofu/releases/download/v${TOFU_VERSION}" && \
     zip="tofu_${TOFU_VERSION}_linux_${TARGETARCH}.zip" && \
-    cd /tmp && \
     curl -fsSLO "$base/$zip" && \
     curl -fsSL "$base/tofu_${TOFU_VERSION}_SHA256SUMS" | grep " ${zip}\$" | sha256sum -c - && \
     unzip -o "$zip" tofu -d /usr/local/bin && \
