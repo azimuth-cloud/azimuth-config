@@ -32,13 +32,21 @@ community_images_default: |-
     {% set kube_manifest_series = kube_version.split(".")[:-1] | join("-") %}
     {% set image_key = "kube_" ~ kube_image_series %}
     {% set manifest_key = community_images_azimuth_images_manifest.keys() | select('search', 'kubernetes-'+kube_manifest_series) | first %}
+    {% set manifest_image = community_images_azimuth_images_manifest[manifest_key] %}
     "{{ image_key }}": {
-      "name": "{{ community_images_azimuth_images_manifest[manifest_key].name }}",
-      "source_url": "{{ community_images_azimuth_images_manifest[manifest_key].url }}",
-      "checksum": "{{ community_images_azimuth_images_manifest[manifest_key].checksum }}",
+      "name": "{{ manifest_image.name }}",
+      "source_url": "{{ manifest_image.url }}",
+      "checksum": "{{ manifest_image.checksum }}",
+      {% if "checksum_sha512" in manifest_image %}
+      "checksum_sha512": "{{ manifest_image.checksum_sha512 }}",
+      {% endif %}
       "source_disk_format": "qcow2",
       "container_format": "bare",
-      "kubernetes_version": "{{ community_images_azimuth_images_manifest[manifest_key].kubernetes_version }}"
+      "kubernetes_version": "{{ manifest_image.kubernetes_version }}",
+      {# Image properties (e.g. os_distro, kube_version) are required by Magnum #}
+      {% if "properties" in manifest_image %}
+      "properties": {{ manifest_image.properties | to_json }},
+      {% endif %}
     }
   }
 community_images_default_visibility: private
