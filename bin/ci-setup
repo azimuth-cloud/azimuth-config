@@ -55,4 +55,5 @@ pip install -U pip
 pip install -r requirements.txt
 
 source ./bin/activate "$AZIMUTH_CONFIG_ENVIRONMENT" "$AZIMUTH_ENVIRONMENT"
-ansible-galaxy install -f -r requirements.yml
+# Ansible Galaxy when available, otherwise git
+./bin/install-collections

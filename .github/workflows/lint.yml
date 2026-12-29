@@ -23,8 +23,24 @@ jobs:
           submodules: true
           persist-credentials: false
 
+      - name: Ensure Python 3.12
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      # ansible-lint installs requirements.yml using Ansible Galaxy, so it fails
+      # when Galaxy is unavailable: install the collections beforehand, from
+      # Galaxy when available, otherwise git, and run ansible-lint offline
+      - name: Install Ansible collections
+        run: |
+          set -e
+          python -m pip install "$(grep '^ansible-core' requirements.txt)"
+          ./bin/install-collections requirements.yml ~/.ansible/collections
+
       - name: Run ansible-lint
         uses: ansible/ansible-lint@9bce2bfb8f4a984e6b13767bc0d6bf0a49492164 # v26.10.1
+        with:
+          args: --offline
 
       - name: Load super-linter configuration
         # Use grep inverse matching to exclude eventual comments in the .env file

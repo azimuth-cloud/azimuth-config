@@ -108,7 +108,13 @@ runs:
         set -e
         source ci.env
         source ./bin/activate "$AZIMUTH_CONFIG_ENVIRONMENT" "$AZIMUTH_ENVIRONMENT"
-        ansible-galaxy install -f -r requirements.yml
+        # Galaxy when available, otherwise git (see bin/install-collections)
+        # Older refs of azimuth-config do not have the script
+        if [ -x ./bin/install-collections ]; then
+          ./bin/install-collections
+        else
+          ansible-galaxy install -f -r requirements.yml
+        fi
 
     - name: Generate secrets for environment
       shell: bash

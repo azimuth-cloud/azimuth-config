@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+
+#####
+# Installs the collections from requirements.yml and their dependencies,
+# from Ansible Galaxy when it is available, otherwise from git.
+#
+# Sources (--source, or $AZIMUTH_COLLECTIONS_SOURCE):
+#   auto    (default) use Galaxy if it answers, fall back to git if it fails
+#   galaxy  use Galaxy only, as "ansible-galaxy install -r requirements.yml"
+#   git     never contact Galaxy: collections in requirements.yml are
+#           installed as given (they must be git sources), and dependencies
+#           declared by Galaxy name (e.g. community.general) are installed
+#           from the matching GitHub repository, at the tag equal to the
+#           pinned version (or the highest tag matching a version range)
+#
+# Usage: install-collections [--source SOURCE] [requirements.yml] [collections path]
+#
+# The collections path defaults to $ANSIBLE_COLLECTIONS_PATH, then to the
+# path used by the ansible.cfg files in this repository. The source that was
+# used is written to <collections path>/.azimuth-collections-source.
+#####
+
+import argparse
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import urllib.request
+
+import yaml
+from packaging.specifiers import SpecifierSet
+from packaging.version import Version
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+SOURCES = ("auto", "galaxy", "git")
+# Seconds to wait for Galaxy to answer the availability probe
+GALAXY_PROBE_TIMEOUT = 10
+# Seconds allowed for a whole Galaxy install before falling back to git
+GALAXY_INSTALL_TIMEOUT = 900
+
+# Galaxy name -> git repository, for collections whose repository does not
+# follow the https://github.com/ansible-collections/<namespace>.<name> rule
+GIT_REPOSITORY_OVERRIDES = {
+    # Dependency of community.general
+    "community.library_inventory_filtering_v1": (
+        "https://github.com/ansible-collections/community.library_inventory_filtering.git"
+    ),
+}
+
+
+def git_url(name):
+    return GIT_REPOSITORY_OVERRIDES.get(name, f"https://github.com/ansible-collections/{name}.git")
+
+
+def install(source, version, path):
+    print(f"Installing {source} @ {version}", flush=True)
+    subprocess.run(
+        [
+            "ansible-galaxy",
+            "collection",
+            "install",
+            "--no-deps",
+            "--force",
+            "--collections-path",
+            str(path),
+            f"git+{source},{version}",
+        ],
+        check=True,
+    )
+
+
+def installed(path):
+    """Returns {name: (version, dependencies)} for the installed collections."""
+    result = {}
+    for manifest in path.glob("ansible_collections/*/*/MANIFEST.json"):
+        info = json.loads(manifest.read_text())["collection_info"]
+        name = f"{info['namespace']}.{info['name']}"
+        result[name] = (info["version"], info.get("dependencies") or {})
+    return result
+
+
+def latest_tag(source, specifier):
+    """Returns the highest release tag of a git repository matching specifier."""
+    output = subprocess.run(
+        ["git", "ls-remote", "--tags", "--refs", source],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    versions = []
+    for line in output.splitlines():
+        tag = line.rsplit("refs/tags/", 1)[-1]
+        try:
+            version = Version(tag)
+        except ValueError:
+            continue
+        if not version.is_prerelease and version in specifier:
+            versions.append((version, tag))
+    return max(versions)[1] if versions else None
+
+
+def as_specifier(spec):
+    spec = str(spec).strip()
+    if spec in ("", "*"):
+        return SpecifierSet()
+    if spec[0].isdigit():
+        return SpecifierSet(f"=={spec}")
+    return SpecifierSet(spec)
+
+
+def galaxy_server():
+    return os.environ.get("ANSIBLE_GALAXY_SERVER", "https://galaxy.ansible.com").rstrip("/")
+
+
+def galaxy_available():
+    """Quick check, so that ansible-galaxy retries are not waited for when Galaxy is down."""
+    url = f"{galaxy_server()}/api/"
+    try:
+        with urllib.request.urlopen(url, timeout=GALAXY_PROBE_TIMEOUT) as response:
+            return response.status < 400
+    except (OSError, ValueError) as exc:
+        print(f"Ansible Galaxy is not available at {url}: {exc}", flush=True)
+        return False
+
+
+def install_from_galaxy(requirements, path):
+    """Returns True if the collections were installed from Galaxy."""
+    print(f"Installing collections using Ansible Galaxy ({galaxy_server()})", flush=True)
+    try:
+        subprocess.run(
+            [
+                "ansible-galaxy",
+                "collection",
+                "install",
+                "--force",
+                "--timeout",
+                "60",
+                "--collections-path",
+                str(path),
+                "--requirements-file",
+                str(requirements),
+            ],
+            check=True,
+            timeout=GALAXY_INSTALL_TIMEOUT,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        print(f"Installing collections using Ansible Galaxy failed: {exc}", flush=True)
+        return False
+    return True
+
+
+def install_from_git(requirements, path):
+    # Git sources installed so far, normalised without the git+ prefix
+    git_sources = set()
+
+    def install_git(source, version):
+        source = source.removeprefix("git+")
+        install(source, version, path)
+        git_sources.add(source)
+
+    # Install the top-level collections exactly as requested
+    for collection in yaml.safe_load(requirements.read_text())["collections"]:
+        if collection.get("type") != "git":
+            sys.exit(f"Only git collections are supported in {requirements}: {collection}")
+        install_git(collection["name"], collection["version"])
+
+    # Then resolve the dependencies until nothing is missing
+    while True:
+        present = installed(path)
+        to_install = {}
+        ranges = {}
+        for name, (_, dependencies) in sorted(present.items()):
+            for dep, spec in dependencies.items():
+                if dep.startswith("git+"):
+                    # Git dependency: the "version" is a git ref
+                    if dep.removeprefix("git+") not in git_sources:
+                        to_install[dep] = str(spec)
+                    continue
+                specifier = as_specifier(spec)
+                if dep in present:
+                    if Version(present[dep][0]) not in specifier:
+                        sys.exit(f"{name} requires {dep} {spec}, but {present[dep][0]} is installed")
+                    continue
+                pinned = [s.version for s in specifier if s.operator in ("==", "===")]
+                if pinned:
+                    source = git_url(dep)
+                    if to_install.get(source, pinned[0]) != pinned[0]:
+                        sys.exit(f"Conflicting pins for {dep}: {to_install[source]} / {pinned[0]}")
+                    to_install[source] = pinned[0]
+                else:
+                    ranges[dep] = ranges.get(dep, SpecifierSet()) & specifier
+        # Pins first: another collection may pin a dependency given as a range
+        if not to_install:
+            for dep, specifier in ranges.items():
+                tag = latest_tag(git_url(dep), specifier)
+                if not tag:
+                    sys.exit(f"No tag of {git_url(dep)} matches {dep} {specifier}")
+                to_install[git_url(dep)] = tag
+        if not to_install:
+            break
+        for source, version in to_install.items():
+            install_git(source, version)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Install the Ansible collections for Azimuth.")
+    parser.add_argument(
+        "--source",
+        choices=SOURCES,
+        default=os.environ.get("AZIMUTH_COLLECTIONS_SOURCE") or "auto",
+    )
+    parser.add_argument("requirements", nargs="?", default=ROOT / "requirements.yml")
+    parser.add_argument("path", nargs="?")
+    args = parser.parse_args()
+    if args.source not in SOURCES:
+        parser.error(f"invalid source {args.source!r}, expected one of {', '.join(SOURCES)}")
+
+    requirements = pathlib.Path(args.requirements)
+    path = pathlib.Path(
+        args.path or os.environ.get("ANSIBLE_COLLECTIONS_PATH", "").split(":")[0] or ROOT / ".ansible" / "collections"
+    )
+    path.mkdir(parents=True, exist_ok=True)
+
+    if args.source == "git":
+        used = "git"
+    elif args.source == "galaxy":
+        if not install_from_galaxy(requirements, path):
+            sys.exit("Ansible Galaxy is required (--source galaxy) but the install failed")
+        used = "galaxy"
+    elif galaxy_available() and install_from_galaxy(requirements, path):
+        used = "galaxy"
+    else:
+        print("Falling back to installing collections from git", flush=True)
+        used = "git"
+    if used == "git":
+        install_from_git(requirements, path)
+
+    (path / ".azimuth-collections-source").write_text(f"{used}\n")
+    print(f"Collections installed from {used} in {path}:")
+    for name, (version, _) in sorted(installed(path).items()):
+        print(f"  {name} {version}")
+
+
+if __name__ == "__main__":
+    main()
