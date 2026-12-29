@@ -1,6 +1,7 @@
 # Deployment method
 
-`azimuth-ops` supports two deployment methods - `singlenode` and `ha`.
+On OpenStack, use `singlenode` for development or `ha` for a production deployment.
+To run Azimuth without OpenStack, see [Standalone Azimuth mode](17-standalone-mode.md).
 
 <!-- prettier-ignore-start -->
 !!! info "Networking automation"
