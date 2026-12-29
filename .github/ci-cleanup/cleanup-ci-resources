@@ -5,16 +5,20 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
+import json
 import logging
 import os
 import re
 import sys
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
+from http.client import HTTPException
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 import openstack
 from keystoneauth1 import exceptions as ks_exceptions
@@ -38,6 +42,8 @@ CI_KEEP_NAMES = {
     "keypair": {"azimuth-stackhpc-large-deploy"},
 }
 KEYPAIR_PREFIXES = ("azimuth-", "packer_")
+KEYPAIR_RUN_ID_RE = re.compile(r"[1-9][0-9]*")
+CI_REPOSITORY = "azimuth-cloud/azimuth-config"
 # OpenStack service used for each resource type.
 RESOURCE_SERVICES = {
     "server": "compute",
@@ -47,6 +53,7 @@ RESOURCE_SERVICES = {
     "floating_ip": "network",
     "port": "network",
     "security_group": "network",
+    "security_group_rule": "network",
     "router": "network",
     "subnet": "network",
     "network": "network",
@@ -70,6 +77,45 @@ class ConfigurationError(ValueError):
     """The cloud configuration is not ready for cleanup."""
 
 
+def completed_keypair_run_attempt(run_id):
+    """Return the latest completed attempt of a workflow that creates ci-<run_id> environments."""
+    if not isinstance(run_id, str) or not KEYPAIR_RUN_ID_RE.fullmatch(run_id):
+        raise ConfigurationError("The keypair run ID must be a positive decimal integer")
+    url = f"https://api.github.com/repos/{CI_REPOSITORY}/actions/runs/{run_id}"
+    request = Request(url, headers={"Accept": "application/vnd.github+json"})
+    if token := os.environ.get("GH_TOKEN"):
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
+    try:
+        with urlopen(request, timeout=10) as response:
+            if response.geturl() != url:
+                raise ConfigurationError(f"GitHub redirected the lookup for run {run_id}")
+            run = json.load(response)
+    except HTTPError as exc:
+        raise ConfigurationError(f"Could not verify GitHub run {run_id} (HTTP {exc.code})") from None
+    except (OSError, HTTPException, UnicodeDecodeError, json.JSONDecodeError):
+        raise ConfigurationError(f"Could not read the GitHub response for run {run_id}") from None
+
+    if (
+        not isinstance(run, dict)
+        or type(run.get("id")) is not int
+        or str(run["id"]) != run_id
+        or get_field(run.get("repository"), "full_name") != CI_REPOSITORY
+        or (run.get("path"), run.get("event"))
+        not in (
+            (".github/workflows/pr.yml", "pull_request"),
+            (".github/workflows/pr.yml", "workflow_dispatch"),
+            (".github/workflows/test-singlenode.yml", "workflow_dispatch"),
+        )
+    ):
+        raise ConfigurationError(f"GitHub run {run_id} is not an Azimuth single-node CI run")
+    if run.get("status") != "completed":
+        raise ConfigurationError(f"GitHub run {run_id} has not completed")
+    attempt = run.get("run_attempt")
+    if type(attempt) is not int or attempt < 1:
+        raise ConfigurationError(f"Missing or invalid attempt for GitHub run {run_id}")
+    return attempt
+
+
 @dataclass(frozen=True)
 class ErrorRecord:
     operation: str
@@ -89,12 +135,27 @@ def safe_label(value):
     return text if SAFE_LABEL_RE.fullmatch(text) else "unknown"
 
 
+def resource_scope(kind, resource_id):
+    return f"{safe_label(kind)}:{safe_label(resource_id)}"
+
+
 def get_field(resource, name, default=None):
     return resource.get(name, default) if isinstance(resource, Mapping) else getattr(resource, name, default)
 
 
 def resource_label(resource):
     return f"{safe_label(get_field(resource, 'name'))} ({safe_label(get_field(resource, 'id'))})"
+
+
+def reachable_groups(group_id, references):
+    visited = set()
+    pending = [group_id]
+    while pending:
+        group = pending.pop()
+        if group not in visited:
+            visited.add(group)
+            pending.extend(references.get(group, ()))
+    return visited
 
 
 def error_code(exc):
@@ -118,7 +179,7 @@ def resource_datetime(value):
         except ValueError:
             return None
     if isinstance(value, datetime):
-        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
     return None
 
 
@@ -140,6 +201,8 @@ class CleanupRunner:
         *,
         delete_resources=False,
         delete_all_keypairs=False,
+        keypair_run_id=None,
+        delete_run_keypair=False,
         now=None,
         server_delete_timeout=300,
         server_attempts=2,
@@ -149,11 +212,20 @@ class CleanupRunner:
         volume_initial_delay=2,
         sleep=time.sleep,
     ):
+        if keypair_run_id is not None:
+            if not isinstance(keypair_run_id, str) or not KEYPAIR_RUN_ID_RE.fullmatch(keypair_run_id):
+                raise ConfigurationError("Supply a positive numeric CI run ID")
+            if delete_resources or delete_all_keypairs:
+                raise ConfigurationError("Run ID cleanup cannot be combined with other cleanup modes")
+        elif delete_run_keypair:
+            raise ConfigurationError("--delete-run-keypair requires --keypair-run-id")
+        self.keypair_run_id = keypair_run_id
+        self.delete_run_keypair = delete_run_keypair
         self.connection, self.project_id = connection, connection.current_project_id
         # only use the project selected by the CI credentials.
         if not self.project_id:
             raise ConfigurationError("OpenStack credentials must be scoped to a project")
-        self.now = now or datetime.now(timezone.utc)
+        self.now = now or datetime.now(UTC)
         self.server_cutoff = self.now - timedelta(hours=SERVER_RETENTION_HOURS)
         self.unused_cutoff = self.now - timedelta(hours=UNUSED_RESOURCE_HOURS)
         self.apply, self.delete_all_keypairs = delete_resources, delete_all_keypairs
@@ -165,23 +237,26 @@ class CleanupRunner:
         self.followup_floating_ips = set()
         self.cache = {}
         self.stats, self.errors = Counter(), []
+        self.current_resource = None
 
     def record_error(self, operation, kind, resource_id, exc):
         code = error_code(exc) if isinstance(exc, BaseException) else safe_label(exc)
+        resource_id = resource_id or self.current_resource or resource_scope("project", self.project_id)
         record = ErrorRecord(safe_label(operation), safe_label(kind), safe_label(resource_id), code)
         # some checks may report the same error, so record it once.
         if record not in self.errors:
             self.errors.append(record)
             LOGGER.error("%s failed for %s %s (%s)", record.operation, record.resource_type, record.resource_id, code)
 
-    def read(self, kind, operation, resource_id="all"):
+    def read(self, kind, operation, resource_id=None):
         try:
             result = list(operation())
 
             # Some child objects have no project ID. Reject IDs for other projects.
-            if any(get_field(item, "project_id") not in (None, "", self.project_id) for item in result):
-                self.record_error("list", kind, resource_id, "project_mismatch")
-                return None
+            for item in result:
+                if get_field(item, "project_id") not in (None, "", self.project_id):
+                    self.record_error("list", kind, get_field(item, "id") or resource_id, "project_mismatch")
+                    return None
             return result
 
         except API_ERRORS as exc:
@@ -205,7 +280,8 @@ class CleanupRunner:
         if proxy_name in {"network", "load_balancer"}:
             options["project_id"] = self.project_id
         method = f"{sdk_resource_name(kind)}s"
-        result = self.read(kind, lambda: getattr(self.resource_proxy(kind), method)(**(options | query)))
+        scope = next((resource_scope(field, value) for field, value in query.items() if field.endswith("_id")), None)
+        result = self.read(kind, lambda: getattr(self.resource_proxy(kind), method)(**(options | query)), scope)
         # Cache only full lists so a filtered result cannot hide other resources.
         if not query:
             self.cache[kind] = result
@@ -217,6 +293,14 @@ class CleanupRunner:
             return getattr(proxy, f"get_{sdk_resource_name(kind)}")(resource_id)
         except exceptions.ResourceNotFound:
             # Another cleanup may have deleted it. Other API errors still need to be reported.
+            return None
+
+    def get_dependency(self, kind, resource_id):
+        """An unreadable dependency blocks cleanup of its parent."""
+        try:
+            return self.get_resource(kind, resource_id)
+        except API_ERRORS as exc:
+            self.record_error("get", kind, resource_id, exc)
             return None
 
     def protected(self, kind, resource):
@@ -275,14 +359,20 @@ class CleanupRunner:
         if followup:
             # Detachment changes timestamps. Do not wait another 24 hours after parent deletion.
             return True
-        # For other leftovers, use time since the last update.
-        timestamp = resource_datetime(get_field(resource, "updated_at") or get_field(resource, "created_at"))
+        # Networks, subnets and security_group: use created_at — deleting their dependencies bumps
+        # updated_at in the same pass, which would push the age check past the cutoff and skip cleanup.
+        if kind in {"network", "subnet", "security_group"}:
+            timestamp = resource_datetime(get_field(resource, "created_at"))
+        else:
+            timestamp = resource_datetime(get_field(resource, "updated_at") or get_field(resource, "created_at"))
         return timestamp is not None and timestamp <= self.unused_cutoff
 
     # Read Nova's attachment API because server list fields may be incomplete.
     def server_volumes(self, server):
         attachments = self.read(
-            "volume_attachment", lambda: self.connection.compute.volume_attachments(server), get_field(server, "id")
+            "volume_attachment",
+            lambda: self.connection.compute.volume_attachments(server),
+            resource_scope("server", get_field(server, "id")),
         )
         if attachments is None:
             return None
@@ -343,7 +433,11 @@ class CleanupRunner:
     # Octavia cascade handles deletion of listeners and health monitors.
     def lb_members(self, lb):
         proxy, lb_id = self.connection.load_balancer, get_field(lb, "id")
-        pools = self.read("pool", lambda: proxy.pools(loadbalancer_id=lb_id, project_id=self.project_id), lb_id)
+        pools = self.read(
+            "pool",
+            lambda: proxy.pools(loadbalancer_id=lb_id, project_id=self.project_id),
+            resource_scope("load_balancer", lb_id),
+        )
         if pools is None:
             return None
 
@@ -355,7 +449,9 @@ class CleanupRunner:
                 return None
             if not any(get_field(parent, "id") == lb_id for parent in parents):
                 continue
-            items = self.read("member", lambda pool=pool: proxy.members(pool), get_field(pool, "id"))
+            items = self.read(
+                "member", lambda pool=pool: proxy.members(pool), resource_scope("pool", get_field(pool, "id"))
+            )
             if items is None:
                 return None
             members.extend(items)
@@ -403,7 +499,7 @@ class CleanupRunner:
             return True
         addresses = self.member_addresses(member)
 
-        if not isinstance(access_subnet, str) or not access_subnet or addresses is None:
+        if addresses is None:
             return None
         try:
             # The backend address may be in a different subnet. Keep that subnet too.
@@ -413,6 +509,24 @@ class CleanupRunner:
 
         return any(address in network for address in addresses)
 
+    def server_interfaces(self, server):
+        server_id = get_field(server, "id")
+        try:
+            # Consume the iterator here because Nova can return 404 during pagination.
+            return list(self.connection.compute.server_interfaces(server))
+        except exceptions.ResourceNotFound:
+            LOGGER.info("Retrying interface lookup for server %s after HTTP 404", safe_label(server_id))
+        try:
+            return list(self.connection.compute.server_interfaces(server))
+        except exceptions.ResourceNotFound:
+            try:
+                if self.get_resource("server", server_id) is None:
+                    LOGGER.info("Server %s disappeared before its interfaces could be listed", safe_label(server_id))
+                    return []
+            except API_ERRORS as exc:
+                self.record_error("get", "server", server_id, exc)
+            raise
+
     def nova_port_ids(self):
         # Nova may still use a port that Neutron shows as unbound, so need to check Nova as well.
         if "nova_port_ids" not in self.cache:
@@ -420,15 +534,25 @@ class CleanupRunner:
             if servers is None:
                 return None
             port_ids = set()
+            complete = True
 
             for server in servers:
-                interfaces = self.read(
-                    "server_interface", lambda server=server: self.connection.compute.server_interfaces(server)
-                )
-                if interfaces is None or any(not get_field(item, "port_id") for item in interfaces):
-                    return None
+                server_id = get_field(server, "id")
+                if not server_id:
+                    self.record_error("list", "server", resource_scope("project", self.project_id), "missing_server_id")
+                    complete = False
+                    continue
+                scope = resource_scope("server", server_id)
+                interfaces = self.read("server_interface", lambda server=server: self.server_interfaces(server), scope)
+                if interfaces is None:
+                    complete = False
+                    continue
+                if any(not get_field(item, "port_id") for item in interfaces):
+                    self.record_error("list", "server_interface", scope, "missing_port_id")
+                    complete = False
+                    continue
                 port_ids.update(get_field(item, "port_id") for item in interfaces)
-            self.cache["nova_port_ids"] = port_ids
+            self.cache["nova_port_ids"] = port_ids if complete else None
         return self.cache["nova_port_ids"]
 
     def volume_copies_clear(self, volume_id):
@@ -441,7 +565,7 @@ class CleanupRunner:
     # Nova may delete attached volumes with the server, so need to check dependencies first.
     def server_volumes_clear(self, volume_ids):
         for volume_id in volume_ids:
-            volume = self.get_resource("volume", volume_id)
+            volume = self.get_dependency("volume", volume_id)
             if volume is None or get_field(volume, "project_id") != self.project_id:
                 return False
             if not self.volume_copies_clear(volume_id):
@@ -498,29 +622,6 @@ class CleanupRunner:
                         return False
             return True
 
-        if kind == "security_group":
-            # Check port use and references from other security groups.
-            ports = self.list_resources("port", refresh=True)
-            groups = self.list_resources("security_group", refresh=True)
-            if ports is None or groups is None:
-                return False
-            if any(
-                not isinstance(get_field(port, "security_group_ids"), list)
-                or resource_id in get_field(port, "security_group_ids")
-                for port in ports
-            ):
-                return False
-            for group in groups:
-                # The group's own rules are deleted with it.
-                if get_field(group, "id") == resource_id:
-                    continue
-                rules = get_field(group, "security_group_rules")
-                if not isinstance(rules, list):
-                    return False
-                if any(get_field(rule, "remote_group_id") == resource_id for rule in rules):
-                    return False
-            return True
-
         if kind == "load_balancer":
             # skip LBs when cctavia operation still running.
             if get_field(resource, "provisioning_status") not in {"ACTIVE", "ERROR"}:
@@ -543,7 +644,9 @@ class CleanupRunner:
                         return False
                     shared_addresses = addresses & fixed_addresses
                     # Keep backends with a port when active or used by VM.
-                    if shared_addresses and (not self.idle_port(port) or get_field(port, "id") in nova_ports):
+                    if shared_addresses and (
+                        not self.idle_port(port, allow_unknown_binding=True) or get_field(port, "id") in nova_ports
+                    ):
                         return False
                     matched.update(shared_addresses)
                 if not addresses <= matched:
@@ -567,7 +670,7 @@ class CleanupRunner:
                     for ip in fixed_ips:
                         if not get_field(ip, "subnet_id"):
                             return False
-                        subnet = self.get_resource("subnet", get_field(ip, "subnet_id"))
+                        subnet = self.get_dependency("subnet", get_field(ip, "subnet_id"))
                         if subnet is None or self.protected("subnet", subnet) or not self.subnet_clear(subnet, ports):
                             return False
             return True
@@ -788,13 +891,103 @@ class CleanupRunner:
     def neutron_delete_options(self, kind, resource):
         # Read Neutron features once and reuse the result.
         if "revision-if-match" not in self.cache:
-            self.cache["revision-if-match"] = self.connection.network.find_extension("revision-if-match") is not None
+            try:
+                extension = self.connection.network.find_extension("revision-if-match")
+            except API_ERRORS as exc:
+                self.record_error("check_revision_support", kind, get_field(resource, "id"), exc)
+                return None
+            self.cache["revision-if-match"] = extension is not None
         revision = get_field(resource, "revision_number")
         if self.cache["revision-if-match"] and isinstance(revision, int) and not isinstance(revision, bool):
             return {"if_revision": revision}
         # A FIP can be attached after our check, so its DELETE must include the revision.
         LOGGER.warning("Skipping %s %s: conditional deletion unavailable", kind, resource_label(resource))
         return None
+
+    def security_group_cycle_rules(self, target):
+        """Return incoming rules safe to remove, or None if another group or port needs the target."""
+        target_id = get_field(target, "id")
+        groups = self.list_resources("security_group", refresh=True)
+        ports = self.list_resources("port", refresh=True)
+        if groups is None or ports is None:
+            return None
+        used = set()
+        for port in ports:
+            ids = get_field(port, "security_group_ids")
+            if not isinstance(ids, list):
+                return None
+            used.update(ids)
+
+        by_id = {get_field(group, "id"): group for group in groups}
+        if not all(by_id) or target_id not in by_id:
+            return None
+        if get_field(by_id[target_id], "revision_number") != get_field(target, "revision_number"):
+            return None
+
+        incoming, outgoing = defaultdict(set), defaultdict(set)
+        rules_to_remove = set()
+        for owner, group in by_id.items():
+            rules = get_field(group, "security_group_rules")
+            if not isinstance(rules, list):
+                if owner != target_id:
+                    return None
+                continue
+            for rule in rules:
+                remote = get_field(rule, "remote_group_id", "missing")
+                if remote == "missing":
+                    return None
+                if not remote or remote == owner:
+                    continue
+                outgoing[owner].add(remote)
+                incoming[remote].add(owner)
+                if remote == target_id:
+                    rule_id = get_field(rule, "id")
+                    if not rule_id:
+                        return None
+                    rules_to_remove.add((owner, rule_id))
+
+        # An incoming reference from outside the cycle must disappear with its owner.
+        owners = reachable_groups(target_id, incoming)
+        if rules_to_remove and not owners <= reachable_groups(target_id, outgoing):
+            return None
+        for owner in owners:
+            group = by_id[owner]
+            if (
+                owner in used
+                or get_field(group, "is_shared") is not False
+                or not self.eligible("security_group", group)
+                or self.neutron_delete_options("security_group", group) is None
+            ):
+                return None
+        return rules_to_remove
+
+    def clear_security_group_cycle(self, target, rules):
+        target_id = get_field(target, "id")
+        for owner, rule_id in sorted(rules):
+            rule = self.get_dependency("security_group_rule", rule_id)
+            if (
+                rule is None
+                or get_field(rule, "project_id") != self.project_id
+                or get_field(rule, "security_group_id") != owner
+                or get_field(rule, "remote_group_id") != target_id
+            ):
+                return False
+            conditions = self.neutron_delete_options("security_group_rule", rule)
+            if conditions is None or self.security_group_cycle_rules(target) != rules:
+                return False
+            try:
+                self.connection.network.delete_security_group_rule(rule_id, ignore_missing=True, **conditions)
+            except API_ERRORS as exc:
+                self.record_error("delete", "security_group_rule", rule_id, exc)
+                return False
+            LOGGER.info(
+                "Removed security group rule %s from %s referencing %s",
+                safe_label(rule_id),
+                safe_label(owner),
+                safe_label(target_id),
+            )
+            rules.remove((owner, rule_id))
+        return self.security_group_cycle_rules(target) == set()
 
     # Check all attached FIPs before deleting an unused port.
     def port_floating_ips_to_release(self, port):
@@ -825,7 +1018,11 @@ class CleanupRunner:
             return
 
         port_fip_ids = {get_field(ip, "id") for ip in port_ips}
-        if not self.dependencies_clear(kind, resource, releasable_fip_ids=port_fip_ids):
+        if kind == "security_group":
+            cycle_rules = self.security_group_cycle_rules(resource)
+            if cycle_rules is None:
+                return
+        elif not self.dependencies_clear(kind, resource, releasable_fip_ids=port_fip_ids):
             return
 
         self.stats[f"{kind}.selected"] += 1
@@ -867,6 +1064,9 @@ class CleanupRunner:
         if kind == "router":
             # Remove router interfaces and the gateway before deleting the router.
             self.cleanup_router(current)
+            return
+
+        if kind == "security_group" and not self.clear_security_group_cycle(current, cycle_rules):
             return
 
         ### LoadBalancer ###
@@ -919,12 +1119,18 @@ class CleanupRunner:
                 or not self.dependencies_clear("router", current)
             ):
                 return
+            operation = "remove"
             try:
                 proxy.remove_interface_from_router(current, port_id=get_field(port, "id"))
+                operation = "wait"
                 proxy.wait_for_delete(port, interval=2, wait=self.volume_delete_timeout)
             except exceptions.ResourceNotFound:
                 # Another cleanup may already have removed this interface.
                 pass
+            except API_ERRORS as exc:
+                interface = f"{resource_scope('router', router_id)}:{resource_scope('port', get_field(port, 'id'))}"
+                self.record_error(operation, "router_interface", interface, exc)
+                return
 
         # Check for new FIPs or routes before removing the gateway.
         current = self.get_resource("router", router_id)
@@ -957,7 +1163,74 @@ class CleanupRunner:
         proxy.wait_for_delete(current, interval=2, wait=self.volume_delete_timeout)
         self.confirmed("router", current)
 
-    # keypairs are belong to user. need to check them only when keypair cleanup is requested.
+    def project_keypair_unused(self, name):
+        servers = self.list_resources("server", refresh=True)
+        if servers is None:
+            return False
+        missing = object()
+        for server in servers:
+            # The SDK's key_name property defaults to None even if Nova omitted the field.
+            key_name = get_field(getattr(server, "_body", server), "key_name", missing)
+            server_id = get_field(server, "id")
+            if get_field(server, "project_id") != self.project_id or (
+                key_name is not None and not isinstance(key_name, str)
+            ):
+                self.record_error("inspect", "server", server_id, "incomplete_keypair_reference")
+                return False
+            if key_name == name:
+                LOGGER.info("Keeping keypair %s: referenced by server %s", name, safe_label(server_id))
+                self.stats["keypair.in_use"] += 1
+                return False
+        return True
+
+    def cleanup_run_keypair(self):
+        run_id = self.keypair_run_id
+        attempt = completed_keypair_run_attempt(run_id)
+        name = f"azimuth-ci-{run_id}-deploy"
+        scope = f"{resource_scope('keypair', name)}:{resource_scope('project', self.project_id)}"
+        self.current_resource = scope
+        operation = "get"
+        try:
+            user_id = self.connection.current_user_id
+            if not user_id:
+                raise ConfigurationError("Cannot determine the authenticated Nova user")
+            key = self.connection.compute.get_keypair(name)
+            fingerprint = get_field(key, "fingerprint")
+            if get_field(key, "name") != name or get_field(key, "user_id") != user_id or not fingerprint:
+                self.record_error("inspect", "keypair", scope, "unverified_keypair")
+                return
+            if not self.project_keypair_unused(name):
+                return
+            self.stats["keypair.selected"] += 1
+            LOGGER.info("Selected keypair %s in project %s", name, safe_label(self.project_id))
+            if not self.delete_run_keypair:
+                return
+
+            if not self.project_keypair_unused(name):
+                return
+            if completed_keypair_run_attempt(run_id) != attempt:
+                raise ConfigurationError(f"Run {run_id} was retried during the keypair check")
+            fresh = self.connection.compute.get_keypair(name)
+            if (
+                get_field(fresh, "name") != name
+                or get_field(fresh, "user_id") != user_id
+                or get_field(fresh, "fingerprint") != fingerprint
+            ):
+                self.record_error("inspect", "keypair", scope, "keypair_changed")
+                return
+            operation = "delete"
+            self.connection.compute.delete_keypair(name, ignore_missing=False, user_id=user_id)
+            self.stats["keypair.deleted"] += 1
+            LOGGER.info("Deleted keypair %s", name)
+        except exceptions.ResourceNotFound:
+            self.stats["keypair.absent"] += 1
+            LOGGER.info("Keypair %s is already absent for the authenticated user", name)
+        except API_ERRORS as exc:
+            self.record_error(operation, "keypair", scope, exc)
+        finally:
+            self.current_resource = None
+
+    # Bulk cleanup also checks the user's servers in other projects.
     def cleanup_keypairs(self):
         keys = self.list_resources("keypair")
         if keys is None:
@@ -971,11 +1244,15 @@ class CleanupRunner:
             # The same user may use a key in other projects.
             servers = list(self.connection.compute.servers(details=True, all_projects=True))
         except API_ERRORS as exc:
-            self.record_error("list", "keypair_server_scope", "all", exc)
+            self.record_error("list", "keypair_server_scope", resource_scope("all_projects_from", self.project_id), exc)
             return
 
+        project_scope = resource_scope("authenticated_project", self.project_id)
         for key in keys:
             name = get_field(key, "name")
+            # Nova identifies a keypair by name within the user account.
+            self.current_resource = f"{resource_scope('keypair', name)}:{project_scope}"
+            operation = "get"
             try:
                 current = self.connection.compute.get_keypair(name)
 
@@ -1004,6 +1281,7 @@ class CleanupRunner:
                     or self.protected("keypair", fresh)
                 ):
                     continue
+                operation = "delete"
                 self.connection.compute.delete_keypair(fresh, ignore_missing=True, user_id=user_id)
                 self.stats["keypair.deleted"] += 1
                 LOGGER.info("Deleted keypair %s", safe_label(name))
@@ -1011,12 +1289,22 @@ class CleanupRunner:
             except exceptions.ResourceNotFound:
                 continue
             except API_ERRORS as exc:
-                self.record_error("delete", "keypair", name, exc)
+                self.record_error(operation, "keypair", self.current_resource, exc)
+        self.current_resource = None
 
     def cleanup_resources(self):
         # follow the cleanup order so dependent resources can be removed afterwards.
         for kind in CLEANUP_ORDER:
+            self.current_resource = None
+            LOGGER.info("Checking %s resources", kind)
             resources = self.list_resources(kind)
+            if kind == "floating_ip":
+                self.stats.setdefault("floating_ip.selected", 0)
+                self.stats.setdefault("floating_ip.deleted", 0)
+                if resources is None:
+                    self.stats["floating_ip.list_failed"] += 1
+                else:
+                    self.stats["floating_ip.listed"] = len(resources)
             if resources is None:
                 # A failed lookup does not stop cleanup of other resource types.
                 continue
@@ -1028,6 +1316,7 @@ class CleanupRunner:
                     targets.setdefault(resource_id, {"id": resource_id})
 
             for resource_id, resource in targets.items():
+                self.current_resource = resource_scope(kind, resource_id)
                 try:
                     if kind == "server":
                         self.cleanup_server(resource)
@@ -1044,9 +1333,13 @@ class CleanupRunner:
                 except API_ERRORS as exc:
                     # Continue with other resources and report a failed run at the end.
                     self.record_error("cleanup", kind, resource_id, exc)
+        self.current_resource = None
 
     def run(self):
         LOGGER.info("Authenticated to project %s", safe_label(self.project_id))
+        if self.keypair_run_id is not None:
+            self.cleanup_run_keypair()
+            return
         # keypair only request skips the general resource sweep.
         if self.apply or not self.delete_all_keypairs:
             self.cleanup_resources()
@@ -1055,14 +1348,19 @@ class CleanupRunner:
 
     def summary_markdown(self):
         resource_mode = "apply" if self.apply else "dry-run"
-        if self.delete_all_keypairs and not self.apply:
+        keypair_mode = "apply" if self.delete_all_keypairs else "disabled"
+        if self.keypair_run_id is not None:
+            resource_mode = "skipped"
+            action = "apply" if self.delete_run_keypair else "dry-run"
+            keypair_mode = f"{action} (`azimuth-ci-{self.keypair_run_id}-deploy`)"
+        elif self.delete_all_keypairs and not self.apply:
             resource_mode = "skipped"
         lines = [
             "### OpenStack cleanup summary",
             "",
             f"- Project: `{safe_label(self.project_id)}`",
             f"- Resource cleanup: {resource_mode}",
-            f"- Keypair cleanup: {'apply' if self.delete_all_keypairs else 'disabled'}",
+            f"- Keypair cleanup: {keypair_mode}",
         ]
         for kind in (*CLEANUP_ORDER, "keypair"):
             counts = {key.split(".")[1]: value for key, value in self.stats.items() if key.startswith(f"{kind}.")}
@@ -1081,6 +1379,10 @@ def main():
     parser.add_argument(
         "--delete-all-keypairs", action="store_true", help="explicitly delete unused prefix-matching keypairs"
     )
+    parser.add_argument("--keypair-run-id", metavar="ID", help="inspect only the deploy keypair for a completed CI run")
+    parser.add_argument(
+        "--delete-run-keypair", action="store_true", help="delete the unused key named by --keypair-run-id"
+    )
     args = parser.parse_args()
     runner = None
 
@@ -1095,9 +1397,9 @@ def main():
         return 1
     except Exception as exc:  # noqa: BLE001 - never emit SDK credentials or response bodies
         if runner is None:
-            LOGGER.error("Cleanup failed (%s)", error_code(exc))
+            LOGGER.error("Cleanup failed before a project or resource was selected (%s)", error_code(exc))
             return 1
-        runner.record_error("run", "cleanup", "all", exc)
+        runner.record_error("run", "cleanup", None, exc)
     summary = runner.summary_markdown()
     LOGGER.info("\n%s", summary.rstrip())
 

@@ -48,7 +48,7 @@ To change these limits, edit `SERVER_RETENTION_HOURS` and `UNUSED_RESOURCE_HOURS
 | Volumes         | `available`, no attachment in Cinder or Nova, and no snapshot or backup.                                                                                  |
 | Floating IPs    | No port, router or fixed IP association. Release the allocation using Neutron's delete API.                                                               |
 | Ports           | `DOWN`, no owner, device or trunk membership. Binding checks are described below. No Nova or LB reference. Attached FIPs must qualify for release.        |
-| Security groups | No port uses the group, and no other group's rule refers to it. The group's own rules are deleted with it.                                                |
+| Security groups | No port uses the group. A reference from a group that must be kept also keeps the group it points to.                                                     |
 | Load balancers  | Provisioning status is `ACTIVE` or `ERROR`. Every backend and health-check address must match unused project ports. LBs without members can also qualify. |
 | Routers         | No FIPs or custom routes. Connected subnets must be unused and not protected. Remove interfaces and the gateway before deleting the router.               |
 | Subnets         | No workload ports or LB references. Neutron-managed DHCP ports can remain.                                                                                |
@@ -56,6 +56,7 @@ To change these limits, edit `SERVER_RETENTION_HOURS` and `UNUSED_RESOURCE_HOURS
 | Keypairs        | Name starts with `azimuth-` or `packer_`, and no server owned by the same user uses that key name. Requested manually, with no age limit.                 |
 
 Age normally means time since `updated_at`.
+Security groups, subnets and networks use `created_at` because removing a dependency can update their timestamps.
 Resources other than servers use `created_at` when no update time is present.
 Servers in `ERROR` or with a deletion task use `created_at`, because deletion can change their update time.
 Times without a timezone, such as Cinder's `2026-09-07T09:03:43.000000`, are read as UTC.
@@ -74,6 +75,11 @@ The script does not query Floating IP port forwarding because Leafcloud does not
 
 The script keeps network `portal-internal`, router `portal-router`, security group `SSH`, security groups named `default` in any letter case, and keypair `azimuth-stackhpc-large-deploy`.
 Shared security groups and shared, external or default networks are also kept.
+
+If `SSH` has a rule that refers to another group, cleanup keeps that group and the rule in `SSH`.
+When two unused groups have a one-way reference, the rule disappears with the group that owns it.
+The referenced group may have to wait until the next run.
+Cleanup removes individual rules only to break a cycle when every group in it is eligible and no group outside it refers to it.
 
 Keeping a network also keeps its subnets.
 Unused workload ports on that network can still qualify for cleanup.
@@ -119,10 +125,22 @@ The scheduled script handles project-wide leftovers instead of running after eve
 
 ## Keypair scope
 
-Keypairs belong to a user, so the script checks server references across that user's projects.
+Keypairs belong to a user, so `--delete-all-keypairs` checks server references across that user's projects.
 This requires permission to list servers across projects.
 The lookup is skipped when there are no candidate keys.
 Deleting a keypair record does not remove keys already installed in a VM.
+
+### One deploy keypair from a completed run
+
+For a completed PR test or single-node test, enter its numeric GitHub Actions run ID in `keypair-run-id` and select the cloud used by that test.
+Leave the deletion options unchecked to preview the result.
+The workflow looks up exactly `azimuth-ci-<run-id>-deploy` as the authenticated user and checks servers in the selected project.
+Use this mode only for a deploy key that was used exclusively in that CI project.
+
+To delete the key, select only `delete-run-keypair` on the default branch.
+Wait for cleanup to finish before re-running the original test, as a retry uses the same key name.
+The script rechecks the server list, the run attempt and the key fingerprint before deletion.
+The equivalent CLI options are `--keypair-run-id ID` for a preview and `--keypair-run-id ID --delete-run-keypair` to apply.
 
 ## Evidence behind the rules
 
