@@ -1,5 +1,7 @@
 import importlib.machinery
 import importlib.util
+import io
+import json
 import shutil
 import subprocess
 import sys
@@ -12,6 +14,7 @@ from unittest import mock
 
 from openstack import exceptions
 from openstack.block_storage.v3.volume import Volume
+from openstack.compute.v2.server import Server
 
 SCRIPT = Path(__file__).parents[1] / ".github" / "ci-cleanup" / "cleanup-ci-resources"
 MODULE_NAME = "cleanup_ci_resources_test_module"
@@ -204,6 +207,55 @@ class CleanupTestCase(unittest.TestCase):
             self.assertEqual([call for call in calls if call[0].startswith(("delete_", "remove_", "update_"))], [])
 
 
+class CompletedKeypairRunTests(unittest.TestCase):
+    run_id = "52320417357"
+    url = "https://api.github.com/repos/azimuth-cloud/azimuth-config/actions/runs/52320417357"
+
+    def github_response(self, **changes):
+        run = {
+            "id": int(self.run_id),
+            "repository": {"full_name": "azimuth-cloud/azimuth-config"},
+            "path": ".github/workflows/pr.yml",
+            "event": "pull_request",
+            "status": "completed",
+            "run_attempt": 4,
+        }
+        response = io.BytesIO(json.dumps(run | changes).encode())
+        response.geturl = lambda: self.url
+        return response
+
+    def test_accepts_completed_single_node_runs(self):
+        for path, event in (
+            (".github/workflows/pr.yml", "pull_request"),
+            (".github/workflows/pr.yml", "workflow_dispatch"),
+            (".github/workflows/test-singlenode.yml", "workflow_dispatch"),
+        ):
+            response = self.github_response(path=path, event=event)
+            with self.subTest(path=path, event=event):
+                with mock.patch.object(MODULE, "urlopen", return_value=response) as get:
+                    self.assertEqual(MODULE.completed_keypair_run_attempt(self.run_id), 4)
+                    self.assertEqual(get.call_args.args[0].full_url, self.url)
+
+    def test_rejects_active_runs_or_unexpected_run_metadata(self):
+        for changes in (
+            {"status": "in_progress"},
+            {"status": "queued"},
+            {"repository": {"full_name": "another/azimuth-config"}},
+            {"id": int(self.run_id) + 1},
+            {"path": ".github/workflows/test-upgrade.yml"},
+            {"run_attempt": None},
+        ):
+            with self.subTest(changes=changes):
+                with mock.patch.object(MODULE, "urlopen", return_value=self.github_response(**changes)):
+                    with self.assertRaises(MODULE.ConfigurationError):
+                        MODULE.completed_keypair_run_attempt(self.run_id)
+
+    def test_failed_requests_block_run_cleanup(self):
+        with mock.patch.object(MODULE, "urlopen", side_effect=TimeoutError()):
+            with self.assertRaises(MODULE.ConfigurationError):
+                MODULE.completed_keypair_run_attempt(self.run_id)
+
+
 class CiExecutionTests(CleanupTestCase):
     def test_ci_keep_list_overrides_disposable_scope(self):
         self.add("network", id="test-network", name="portal-internal")
@@ -240,7 +292,9 @@ class CiExecutionTests(CleanupTestCase):
 
     def test_resource_from_another_project_is_not_deleted(self):
         self.add("server", project_id="another-project")
-        self.make_runner().run()
+        runner = self.make_runner()
+        runner.run()
+        self.assertIn(MODULE.ErrorRecord("list", "server", SERVER_ID, "project_mismatch"), runner.errors)
         self.assert_no_mutations()
 
     def test_dry_run_issues_no_cloud_mutations(self):
@@ -281,9 +335,54 @@ class CiExecutionTests(CleanupTestCase):
         self.connection.block_storage.delete_volume.assert_called_once()
         self.connection.network.delete_port.assert_not_called()
         self.connection.load_balancer.load_balancers.assert_called()
-        self.assertTrue(
-            any(error.resource_type == "load_balancer" and error.error_code == "http_503" for error in runner.errors)
+        self.assertEqual(
+            {error.resource_id for error in runner.errors if error.resource_type == "load_balancer"},
+            {f"project:{PROJECT_ID}", f"port:{PORT_ID}"},
         )
+
+    def test_failed_dependency_get_reports_volume_being_checked_for_server(self):
+        self.add("server", attached_volumes=[{"id": VOLUME_ID}])
+        self.connection.block_storage.get_volume.side_effect = http_error(503)
+        runner = self.make_runner()
+        runner.run()
+        self.assertEqual(runner.errors, [MODULE.ErrorRecord("get", "volume", VOLUME_ID, "http_503")])
+        self.assert_no_mutations()
+
+    def test_filtered_list_error_reports_filter_id(self):
+        self.add("volume")
+        self.connection.block_storage.snapshots.side_effect = http_error(503)
+        runner = self.make_runner()
+        runner.run()
+        self.assertEqual(runner.errors, [MODULE.ErrorRecord("list", "snapshot", f"volume_id:{VOLUME_ID}", "http_503")])
+        self.assert_no_mutations()
+
+    def test_router_interface_wait_error_identifies_router_and_port(self):
+        self.add("network", id="test-network")
+        self.add("subnet", id="test-subnet")
+        router = self.add("router", id="55555555-5555-5555-5555-555555555555")
+        self.add(
+            "port",
+            device_id=router.id,
+            device_owner="network:router_interface",
+            fixed_ips=[{"subnet_id": "test-subnet"}],
+        )
+        self.connection.network.wait_for_delete.side_effect = http_error(503)
+        runner = self.make_runner()
+        runner.run()
+        self.connection.network.delete_router.assert_not_called()
+        self.assertIn(
+            MODULE.ErrorRecord("wait", "router_interface", f"router:{router.id}:port:{PORT_ID}", "http_503"),
+            runner.errors,
+        )
+
+    def test_keypair_get_error_identifies_key_name_and_authenticated_project(self):
+        key = self.add("keypair", name="azimuth-test")
+        self.connection.compute.get_keypair.side_effect = http_error(403)
+        runner = self.make_runner(delete_resources=False, delete_all_keypairs=True)
+        runner.run()
+        scope = f"keypair:{key.name}:authenticated_project:{PROJECT_ID}"
+        self.assertEqual(runner.errors, [MODULE.ErrorRecord("get", "keypair", scope, "http_403")])
+        self.assert_no_mutations()
 
     def test_detail_lookup_treats_only_not_found_as_absence(self):
         runner = self.make_runner()
@@ -570,14 +669,16 @@ class DependencyTests(CleanupTestCase):
         self.make_runner().run()
         self.assert_no_mutations()
 
-    def test_failed_revision_support_lookup_is_reported_without_deleting(self):
-        self.add("floating_ip")
+    def test_failed_revision_support_lookup_for_fip_on_port_is_reported_without_deleting(self):
+        self.add("floating_ip", port_id=PORT_ID)
         self.add("port")
         self.connection.network.find_extension.side_effect = http_error(403)
         runner = self.make_runner()
         runner.run()
         self.assert_no_mutations()
-        self.assertTrue(runner.errors)
+        self.assertEqual(
+            runner.errors, [MODULE.ErrorRecord("check_revision_support", "floating_ip", FIP_ID, "http_403")]
+        )
 
     def test_idle_unreferenced_port_can_be_deleted(self):
         for fields in (
@@ -612,6 +713,62 @@ class DependencyTests(CleanupTestCase):
         self.make_runner().run()
         self.connection.network.delete_port.assert_not_called()
 
+    def test_interface_lookup_retries_a_paginated_404(self):
+        server = self.add("server")
+
+        def interrupted_page():
+            yield SimpleNamespace(port_id="stale-port")
+            raise exceptions.ResourceNotFound()
+
+        interfaces = self.connection.compute.server_interfaces
+        interfaces.side_effect = [interrupted_page(), [SimpleNamespace(port_id=PORT_ID)]]
+        runner = self.make_runner()
+        self.assertEqual(runner.nova_port_ids(), {PORT_ID})
+        self.assertEqual(interfaces.call_args_list, [mock.call(server), mock.call(server)])
+        self.connection.compute.get_server.assert_not_called()
+        self.assertFalse(runner.errors)
+
+    def test_interface_404_for_a_deleted_server_does_not_hide_other_servers_ports(self):
+        missing = resource("server")
+        live = self.add("server", id="55555555-5555-5555-5555-555555555555")
+        self.connection.compute.servers.side_effect = lambda **kwargs: [missing, live]
+        interfaces = self.connection.compute.server_interfaces
+        interfaces.side_effect = [
+            exceptions.ResourceNotFound(),
+            exceptions.ResourceNotFound(),
+            [SimpleNamespace(port_id=PORT_ID)],
+        ]
+        runner = self.make_runner()
+        self.assertEqual(runner.nova_port_ids(), {PORT_ID})
+        self.assertEqual(interfaces.call_args_list, [mock.call(missing), mock.call(missing), mock.call(live)])
+        self.connection.compute.get_server.assert_called_once_with(missing.id)
+        self.assertFalse(runner.errors)
+
+    def test_unreadable_server_interfaces_block_port_deletion_and_scan_the_next_server(self):
+        for lookup_errors, parent_error in (
+            ([exceptions.ResourceNotFound(), exceptions.ResourceNotFound()], None),
+            ([exceptions.ResourceNotFound(), exceptions.ResourceNotFound()], http_error(503)),
+            ([http_error(403)], None),
+        ):
+            with self.subTest(lookup_errors=lookup_errors, parent_error=parent_error):
+                self.reset_cloud()
+                port = self.add("port")
+                server = self.add("server")
+                other = self.add("server", id="55555555-5555-5555-5555-555555555555")
+                interfaces = self.connection.compute.server_interfaces
+                interfaces.side_effect = [*lookup_errors, []]
+                if parent_error:
+                    self.connection.compute.get_server.side_effect = parent_error
+                runner = self.make_runner()
+                runner.cleanup_one("port", port)
+                self.assertEqual(
+                    interfaces.call_args_list, [mock.call(server)] * len(lookup_errors) + [mock.call(other)]
+                )
+                self.assertIn(f"server:{SERVER_ID}", runner.summary_markdown())
+                if parent_error:
+                    self.assertIn(f"`get` `server` `{SERVER_ID}`: `http_503`", runner.summary_markdown())
+                self.connection.network.delete_port.assert_not_called()
+
     def test_freshly_detached_old_floating_ip_is_preserved(self):
         self.add("floating_ip", updated_at=NOW.isoformat())
         self.make_runner().run()
@@ -636,7 +793,7 @@ class DependencyTests(CleanupTestCase):
                 self.reset_cloud()
                 group = self.add("security_group", id="group-id", security_group_rules=own_rules)
                 self.add(
-                    "security_group", id="other-group", security_group_rules=other_rules, updated_at=NOW.isoformat()
+                    "security_group", id="other-group", security_group_rules=other_rules, created_at=NOW.isoformat()
                 )
                 self.make_runner().run()
                 self.assertEqual(self.connection.network.delete_security_group.call_count, int(delete))
@@ -750,6 +907,145 @@ class DependencyTests(CleanupTestCase):
                 self.make_runner().run()
                 self.connection.network.remove_interface_from_router.assert_not_called()
                 self.connection.network.delete_router.assert_not_called()
+
+
+class SecurityGroupCleanupTests(CleanupTestCase):
+    def reset_cloud(self):
+        super().reset_cloud()
+        self.network = self.connection.network
+        self.network.get_security_group_rule.side_effect = self.get_rule
+        self.network.delete_security_group_rule.side_effect = self.delete_rule
+        self.network.delete_security_group.side_effect = self.delete_group
+
+    def add_rule(self, owner, remote):
+        rule = {
+            "id": f"{owner.id}-to-{remote.id}",
+            "security_group_id": owner.id,
+            "remote_group_id": remote.id,
+            "project_id": PROJECT_ID,
+            "revision_number": 1,
+        }
+        owner.security_group_rules.append(rule)
+        return rule
+
+    def get_rule(self, identifier):
+        rule_id = identifier if isinstance(identifier, str) else MODULE.get_field(identifier, "id")
+        for group in self.items["security_group"].values():
+            for rule in group.security_group_rules:
+                if rule["id"] == rule_id:
+                    return rule
+        raise exceptions.ResourceNotFound()
+
+    def delete_rule(self, identifier, *, ignore_missing=True, if_revision):
+        rule = self.get_rule(identifier)
+        self.assertEqual(if_revision, rule["revision_number"])
+        owner = self.get("security_group", rule["security_group_id"])
+        owner.security_group_rules.remove(rule)
+        owner.revision_number += 1
+
+    def delete_group(self, group, *, ignore_missing=True, if_revision):
+        self.assertEqual(if_revision, group.revision_number)
+        for other in self.items["security_group"].values():
+            if other.id != group.id:
+                self.assertFalse(any(rule["remote_group_id"] == group.id for rule in other.security_group_rules))
+
+    def test_kept_group_preserves_both_ends_of_its_reference(self):
+        for fields, attached in (
+            ({"name": "SSH"}, False),
+            ({"name": "default"}, False),
+            ({"is_shared": True}, False),
+            ({"created_at": NOW.isoformat()}, False),
+            ({}, True),
+        ):
+            for reciprocal in (False, True):
+                with self.subTest(fields=fields, attached=attached, reciprocal=reciprocal):
+                    self.reset_cloud()
+                    group = self.add("security_group", id="target")
+                    kept = self.add("security_group", id="kept", **fields)
+                    self.add_rule(kept, group)
+                    if reciprocal:
+                        self.add_rule(group, kept)
+                    if attached:
+                        self.add("port", status="ACTIVE", security_group_ids=[kept.id])
+                    self.make_runner().run()
+                    self.assert_no_mutations()
+
+    def test_outside_reference_preserves_a_pair_with_circular_rules(self):
+        first = self.add("security_group", id="first")
+        second = self.add("security_group", id="second")
+        ssh = self.add("security_group", id="ssh", name="SSH")
+        self.add_rule(first, second)
+        self.add_rule(second, first)
+        self.add_rule(ssh, first)
+        self.make_runner().run()
+        self.assert_no_mutations()
+
+    def test_two_unused_groups_with_circular_rules_can_be_deleted(self):
+        first = self.add("security_group", id="first")
+        second = self.add("security_group", id="second")
+        self.add_rule(first, second)
+        self.add_rule(second, first)
+        self.make_runner(delete_resources=False).run()
+        self.assert_no_mutations()
+        runner = self.make_runner()
+        runner.run()
+        self.assertFalse(runner.errors)
+        self.assertEqual(runner.stats["security_group.deleted"], 2)
+        self.assertEqual(self.items["security_group"], {})
+        self.assertTrue(self.network.get_security_group_rule.called)
+        self.assertTrue(self.network.delete_security_group_rule.called)
+
+    def test_three_group_cycle_needs_only_one_rule_removed(self):
+        first = self.add("security_group", id="first")
+        second = self.add("security_group", id="second")
+        third = self.add("security_group", id="third")
+        self.add_rule(first, second)
+        self.add_rule(second, third)
+        self.add_rule(third, first)
+        runner = self.make_runner()
+        runner.run()
+        self.assertFalse(runner.errors)
+        self.assertEqual(runner.stats["security_group.deleted"], 3)
+        self.network.delete_security_group_rule.assert_called_once()
+
+    def test_new_port_on_rule_owner_preserves_both_groups_before_rule_delete(self):
+        first = self.add("security_group", id="first")
+        second = self.add("security_group", id="second")
+        self.add_rule(first, second)
+        self.add_rule(second, first)
+
+        def attach_port(identifier):
+            rule = self.get_rule(identifier)
+            self.add("port", status="ACTIVE", security_group_ids=[rule["security_group_id"]])
+            return rule
+
+        self.network.get_security_group_rule.side_effect = attach_port
+        self.make_runner().run()
+        self.assertTrue(self.network.get_security_group_rule.called)
+        self.assert_no_mutations()
+
+    def test_one_way_reference_disappears_with_its_unused_owner(self):
+        target = self.add("security_group", id="target")
+        owner = self.add("security_group", id="owner")
+        self.add_rule(owner, target)
+        # The target may have been visited before its owner in the first sweep.
+        for _ in range(2):
+            runner = self.make_runner()
+            runner.run()
+            self.assertFalse(runner.errors)
+        self.assertEqual(self.items["security_group"], {})
+        self.network.delete_security_group_rule.assert_not_called()
+
+    def test_rule_revision_conflict_preserves_both_groups(self):
+        first = self.add("security_group", id="first")
+        second = self.add("security_group", id="second")
+        rules = [self.add_rule(first, second), self.add_rule(second, first)]
+        self.network.delete_security_group_rule.side_effect = http_error(412)
+        runner = self.make_runner()
+        runner.run()
+        self.network.delete_security_group.assert_not_called()
+        self.assertTrue(runner.errors)
+        self.assertTrue(all(error.resource_id in {rule["id"] for rule in rules} for error in runner.errors))
 
 
 class LoadBalancerTests(CleanupTestCase):
@@ -928,6 +1224,27 @@ class LoadBalancerTests(CleanupTestCase):
 
 
 class FloatingIpReleaseTests(CleanupTestCase):
+    def test_fip_summary_distinguishes_no_candidates_from_a_failed_list(self):
+        self.add("floating_ip", updated_at=NOW.isoformat())
+        runner = self.make_runner()
+        runner.run()
+        self.assertIn("floating_ip: 0 deleted, 1 listed, 0 selected", runner.summary_markdown())
+        self.connection.network.ips.side_effect = http_error(503)
+        runner = self.make_runner()
+        runner.run()
+        self.assertIn("floating_ip: 0 deleted, 1 list_failed, 0 selected", runner.summary_markdown())
+        self.assertIn(PROJECT_ID, runner.errors[0].resource_id)
+        self.assert_no_mutations()
+
+    def test_fip_deletion_is_reported_only_after_wait_succeeds(self):
+        ip = self.add("floating_ip")
+        self.connection.network.wait_for_delete.side_effect = exceptions.ResourceTimeout()
+        runner = self.make_runner()
+        runner.run()
+        self.connection.network.delete_ip.assert_called_once_with(ip, ignore_missing=True, if_revision=5)
+        self.assertIn("floating_ip: 0 deleted, 1 listed, 1 selected", runner.summary_markdown())
+        self.assertEqual(runner.errors[0].resource_id, ip.id)
+
     def parent_with_fip(self, kind):
         parent = self.add(kind)
         port_id = PORT_ID if kind == "server" else parent.vip_port_id
@@ -1150,6 +1467,7 @@ class KeypairTests(CleanupTestCase):
         runner = self.make_runner(delete_resources=False, delete_all_keypairs=True)
         runner.run()
         self.connection.compute.delete_keypair.assert_called_once()
+        self.connection.compute.servers.assert_called_once_with(details=True, all_projects=True)
         self.connection.compute.delete_server.assert_not_called()
         self.assertIn("Resource cleanup: skipped", runner.summary_markdown())
         self.assertIn("Keypair cleanup: apply", runner.summary_markdown())
@@ -1200,6 +1518,143 @@ class KeypairTests(CleanupTestCase):
                     candidate,
                 )
                 self.assertEqual(bool(runner.errors), candidate)
+
+
+class RunKeypairTests(CleanupTestCase):
+    run_id = "52320417357"
+    key_name = "azimuth-ci-52320417357-deploy"
+
+    def setUp(self):
+        super().setUp()
+        self.connection.current_user_id = "ci-user"
+        self.compute = self.connection.compute
+        self.key = self.add("keypair", name=self.key_name)
+        self.add("keypair", name="azimuth-ci-52320417358-deploy")
+        self.run_attempt = self.enterContext(mock.patch.object(MODULE, "completed_keypair_run_attempt", return_value=4))
+
+    def target_runner(self, apply=True):
+        return self.make_runner(delete_resources=False, keypair_run_id=self.run_id, delete_run_keypair=apply)
+
+    def test_preview_only_checks_the_named_key_and_project_servers(self):
+        self.add("server")
+        runner = self.target_runner(apply=False)
+        runner.run()
+        self.run_attempt.assert_called_once_with(self.run_id)
+        self.assertEqual(self.compute.get_keypair.call_args.args[0], self.key_name)
+        self.compute.servers.assert_called_once_with(details=True)
+        self.compute.keypairs.assert_not_called()
+        self.assertFalse(self.connection.network.method_calls)
+        self.assertFalse(self.connection.block_storage.method_calls)
+        self.assertFalse(self.connection.load_balancer.method_calls)
+        self.assert_no_mutations()
+        self.assertEqual(runner.errors, [])
+        summary = runner.summary_markdown()
+        self.assertIn("Resource cleanup: skipped", summary)
+        self.assertIn(f"Keypair cleanup: dry-run (`{self.key_name}`)", summary)
+        self.assertIn("keypair: 1 selected", summary)
+
+    def test_deletes_only_run_key_after_rechecking_attempt_and_key(self):
+        self.add("server")
+        runner = self.target_runner()
+        runner.run()
+        self.assertEqual(self.run_attempt.call_args_list, [mock.call(self.run_id)] * 2)
+        self.assertEqual([call.args[0] for call in self.compute.get_keypair.call_args_list], [self.key_name] * 2)
+        self.assertEqual(self.compute.servers.call_args_list, [mock.call(details=True)] * 2)
+        self.compute.keypairs.assert_not_called()
+        self.assertEqual(self.events, ["delete:keypair"])
+        self.compute.delete_keypair.assert_called_once_with(self.key_name, ignore_missing=False, user_id="ci-user")
+        self.assertIn("keypair: 1 deleted, 1 selected", runner.summary_markdown())
+        self.assertEqual(runner.errors, [])
+
+    def test_unsafe_server_results_preserve_key(self):
+        missing_key_name = resource("server")
+        del missing_key_name.key_name
+        for server in (
+            resource("server", key_name=self.key_name, user_id="another-user"),
+            resource("server", project_id=None),
+            resource("server", project_id="another-project"),
+            missing_key_name,
+        ):
+            with self.subTest(server=server):
+                self.compute.servers.side_effect = lambda **kwargs: iter([resource("server"), server])
+                self.target_runner().run()
+                self.assert_no_mutations()
+
+    def test_sdk_server_with_explicit_null_key_name_differs_from_missing_field(self):
+        for fields, selected in (({}, False), ({"key_name": None}, True)):
+            with self.subTest(fields=fields):
+                server = Server.existing(id=SERVER_ID, project_id=PROJECT_ID, **fields)
+                self.compute.servers.side_effect = lambda **kwargs: [server]
+                runner = self.target_runner(apply=False)
+                runner.run()
+                self.assertEqual(bool(runner.stats["keypair.selected"]), selected)
+                self.assertEqual(bool(runner.errors), not selected)
+
+    def test_reference_appearing_before_delete_preserves_key(self):
+        self.compute.servers.side_effect = [[], [resource("server", key_name=self.key_name)]]
+        runner = self.target_runner()
+        runner.run()
+        self.assertEqual(self.compute.servers.call_args_list, [mock.call(details=True)] * 2)
+        self.assertIn("1 in_use", runner.summary_markdown())
+        self.assert_no_mutations()
+
+    def test_incomplete_server_list_preserves_key(self):
+        def servers(**kwargs):
+            yield resource("server")
+            raise http_error(503)
+
+        self.compute.servers.side_effect = servers
+        runner = self.target_runner()
+        runner.run()
+        self.assertTrue(runner.errors)
+        self.assert_no_mutations()
+
+    def test_missing_or_replaced_key_is_not_deleted(self):
+        for changes in ({"name": "another-key"}, {"user_id": "another-user"}, {"fingerprint": "new-fingerprint"}):
+            with self.subTest(changes=changes):
+                fresh = resource("keypair", **({"name": self.key_name} | changes))
+                self.compute.get_keypair.side_effect = [self.key, fresh]
+                self.target_runner().run()
+                self.assert_no_mutations()
+        self.compute.get_keypair.side_effect = exceptions.ResourceNotFound()
+        runner = self.target_runner()
+        runner.run()
+        self.assertEqual(runner.errors, [])
+        self.assertIn("keypair: 1 absent", runner.summary_markdown())
+        self.assert_no_mutations()
+
+    def test_target_owner_must_be_authenticated_user(self):
+        self.connection.current_user_id = "another-user"
+        self.target_runner().run()
+        self.assert_no_mutations()
+
+    def test_run_must_be_complete_before_key_lookup(self):
+        self.run_attempt.side_effect = MODULE.ConfigurationError("Run in progress")
+        with self.assertRaises(MODULE.ConfigurationError):
+            self.target_runner().run()
+        self.assertFalse(self.compute.method_calls)
+
+    def test_rerun_between_checks_prevents_deletion(self):
+        self.run_attempt.side_effect = [4, 5]
+        with self.assertRaises(MODULE.ConfigurationError):
+            self.target_runner().run()
+        self.assert_no_mutations()
+
+    def test_invalid_inputs_never_fall_back_to_general_cleanup(self):
+        for run_id, flags in (
+            ("0", {}),
+            ("07", {}),
+            (" ", {}),
+            ("1/2", {}),
+            ("", {}),
+            (None, {"delete_run_keypair": True}),
+            (self.run_id, {"delete_resources": True}),
+            (self.run_id, {"delete_all_keypairs": True}),
+        ):
+            with self.subTest(run_id=run_id, flags=flags), self.assertRaises(MODULE.ConfigurationError):
+                options = {"delete_resources": False, "keypair_run_id": run_id, **flags}
+                self.make_runner(**options).run()
+        self.assertFalse(self.compute.method_calls)
 
 
 class SafeLoggingTests(CleanupTestCase):

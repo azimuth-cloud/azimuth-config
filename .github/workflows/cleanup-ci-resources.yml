@@ -2,6 +2,7 @@
 name: Clean up stale CI resources
 
 permissions:
+  actions: read
   contents: read
 
 on: # yamllint disable-line rule:truthy
@@ -20,6 +21,16 @@ on: # yamllint disable-line rule:truthy
       delete-all-keypairs:
         type: boolean
         description: "Delete unused CI keypairs"
+        required: true
+        default: false
+      keypair-run-id:
+        type: string
+        description: "Check only the deploy keypair for this completed CI run ID"
+        required: false
+        default: ""
+      delete-run-keypair:
+        type: boolean
+        description: "Delete the unused keypair for the specified run ID"
         required: true
         default: false
       target-cloud:
@@ -65,18 +76,33 @@ jobs:
       - name: Clean up stale CI resources
         run: |
           args=()
-          if [[ "$DELETE_RESOURCES" == "true" ]]; then
-            args+=(--delete-resources)
-          fi
-          if [[ "$DELETE_ALL_KEYPAIRS" == "true" ]]; then
-            args+=(--delete-all-keypairs)
+          if [[ -n "$KEYPAIR_RUN_ID" || "$DELETE_RUN_KEYPAIR" == "true" ]]; then
+            if [[ ! "$KEYPAIR_RUN_ID" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::Supply a positive numeric CI run ID."
+              exit 1
+            fi
+            if [[ "$DELETE_RESOURCES" == "true" || "$DELETE_ALL_KEYPAIRS" == "true" ]]; then
+              echo "::error::Run ID cleanup cannot be combined with resource or bulk keypair deletion."
+              exit 1
+            fi
+            args+=(--keypair-run-id "$KEYPAIR_RUN_ID")
+            if [[ "$DEFAULT_BRANCH" == "true" && "$DELETE_RUN_KEYPAIR" == "true" ]]; then
+              args+=(--delete-run-keypair)
+            fi
+          elif [[ "$DEFAULT_BRANCH" == "true" ]]; then
+            if [[ "$DELETE_RESOURCES" == "true" ]]; then
+              args+=(--delete-resources)
+            fi
+            if [[ "$DELETE_ALL_KEYPAIRS" == "true" ]]; then
+              args+=(--delete-all-keypairs)
+            fi
           fi
           python .github/ci-cleanup/cleanup-ci-resources "${args[@]}"
         env:
           # A branch dispatch can inspect candidates; only the default branch can delete resources.
-          DELETE_RESOURCES: >-
-            ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-                && (github.event_name == 'schedule' || inputs.delete-resources) }}
-          DELETE_ALL_KEYPAIRS: >-
-            ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-                && inputs.delete-all-keypairs || false }}
+          DEFAULT_BRANCH: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+          DELETE_RESOURCES: ${{ github.event_name == 'schedule' || inputs.delete-resources }}
+          DELETE_ALL_KEYPAIRS: ${{ inputs.delete-all-keypairs }}
+          KEYPAIR_RUN_ID: ${{ inputs.keypair-run-id }}
+          DELETE_RUN_KEYPAIR: ${{ inputs.delete-run-keypair }}
+          GH_TOKEN: ${{ inputs.keypair-run-id && github.token || '' }}
