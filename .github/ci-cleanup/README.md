@@ -32,29 +32,29 @@ During deletion, a floating IP (FIP) can also qualify once its server is gone.
 
 To delete resources, run the script with the flags for the scope you want.
 
-| Flags | Deletes |
-| --- | --- |
-| `--delete-resources` | Eligible project resources, excluding keypairs |
-| `--delete-all-keypairs` | Eligible CI deploy keypairs only |
-| `--delete-resources --delete-all-keypairs` | Both, as in the workflow |
+| Flags                                      | Deletes                                        |
+| ------------------------------------------ | ---------------------------------------------- |
+| `--delete-resources`                       | Eligible project resources, excluding keypairs |
+| `--delete-all-keypairs`                    | Eligible CI deploy keypairs only               |
+| `--delete-resources --delete-all-keypairs` | Both, as in the workflow                       |
 
 ## Deletion rules
 
 Servers, load balancers and CI deploy keypairs must be at least **six hours** old.
 The other resources below have a **24-hour** age limit, with exceptions for [resources released during cleanup](#cleanup-order-and-retries).
 
-| Resource | Additional conditions |
-| --- | --- |
-| Servers | `ACTIVE`, `BUILD`, `ERROR` or `SHUTOFF`, unlocked, with no task in progress except deletion. Attached volumes must have no snapshots or backups. |
-| Load balancers | Provisioning status is `ACTIVE` or `ERROR`. Octavia deletes the load balancer and its listeners and pools together. |
-| Keypairs | The name starts with `azimuth-`, contains lowercase `ci` and ends in `-deploy`. See [Keypair scope](#keypair-scope). |
-| Floating IPs | No port, router or fixed IP association. |
-| Volumes | `available`, with no Cinder or Nova attachment, snapshot or backup. |
-| Ports | `DOWN`, with no owner, attached device or trunk. No server or load balancer uses it. Any attached FIPs must qualify for release. |
-| Security groups | No port uses the group. References from other groups must clear before deletion. |
-| Routers | No FIPs or custom routes. Connected subnets must be unused and unprotected. |
-| Subnets | No workload ports or load balancer references. Neutron-managed DHCP ports can remain. |
-| Networks | No ports, subnets or load balancer VIP references. |
+| Resource        | Additional conditions                                                                                                                            |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Servers         | `ACTIVE`, `BUILD`, `ERROR` or `SHUTOFF`, unlocked, with no task in progress except deletion. Attached volumes must have no snapshots or backups. |
+| Load balancers  | Provisioning status is `ACTIVE` or `ERROR`. Octavia deletes the load balancer and its listeners and pools together.                              |
+| Keypairs        | The name starts with `azimuth-`, contains lowercase `ci` and ends in `-deploy`. See [Keypair scope](#keypair-scope).                             |
+| Floating IPs    | No port, router or fixed IP association.                                                                                                         |
+| Volumes         | `available`, with no Cinder or Nova attachment, snapshot or backup.                                                                              |
+| Ports           | `DOWN`, with no owner, attached device or trunk. No server or load balancer uses it. Any attached FIPs must qualify for release.                 |
+| Security groups | No port uses the group. References from other groups must clear before deletion.                                                                 |
+| Routers         | No FIPs or custom routes. Connected subnets must be unused and unprotected.                                                                      |
+| Subnets         | No workload ports or load balancer references. Neutron-managed DHCP ports can remain.                                                            |
+| Networks        | No ports, subnets or load balancer VIP references.                                                                                               |
 
 Cleanup normally measures age from `updated_at`.
 Keypairs, networks, subnets and security groups use `created_at`, as do servers in `ERROR` or with a deletion task.
