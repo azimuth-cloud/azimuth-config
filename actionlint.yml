@@ -9,10 +9,6 @@ paths:
 #  .github/workflows/**/*.yml:
 #    ignore: []
 
-  .github/workflows/cleanup-ci-resources.yml:
-    ignore:
-      - "string should not be empty"
-
   .github/workflows/pr.yml:
     ignore:
       - "string should not be empty"
